@@ -520,14 +520,12 @@ int gmr_destroy_all(void) {
  * discarded after any window is created or destroyed.
  *****************************************************************************/
 
-static inline int gmr_lookup_locking(void)
-{
 #ifdef HAVE_PTHREADS
+static int gmr_lookup_locking(void)
+{
   return ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE;
-#else
-  return 0;
-#endif
 }
+#endif
 
 #ifdef ARMCII_GMR_LOOKUP_LIST
 
