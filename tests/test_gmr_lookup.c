@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010. See COPYRIGHT in top-level directory.
+ * Copyright (C) 2026. See COPYRIGHT in top-level directory.
  */
 
 /** Test of the address -> window lookup (gmr_lookup).
