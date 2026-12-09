@@ -520,6 +520,15 @@ int gmr_destroy_all(void) {
  * discarded after any window is created or destroyed.
  *****************************************************************************/
 
+static int gmr_lookup_locking(void)
+{
+#ifdef HAVE_PTHREADS
+  return ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE;
+#else
+  return 0;
+#endif
+}
+
 #ifdef ARMCII_GMR_LOOKUP_LIST
 
 /** Lookup a shared memory region using an address and process id
@@ -602,15 +611,6 @@ static unsigned long gmr_generation = 1;
  * path.  Lock order: gmr_index_mutex, then gmr_list_mutex. */
 static pthread_mutex_t gmr_index_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
-
-static int gmr_lookup_locking(void)
-{
-#ifdef HAVE_PTHREADS
-  return ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE;
-#else
-  return 0;
-#endif
-}
 
 static void gmr_index_invalidate(void)
 {
