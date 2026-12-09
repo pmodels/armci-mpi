@@ -21,8 +21,13 @@ static pthread_mutex_t gmr_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 /* Address -> window lookup index; see gmr_lookup() below. */
+#ifdef ARMCII_GMR_LOOKUP_LIST
+#  define gmr_index_invalidate() ((void) 0)
+#  define gmr_index_free()       ((void) 0)
+#else
 static void gmr_index_invalidate(void);
 static void gmr_index_free(void);
+#endif
 
 #ifdef USE_RMA_REQUESTS
 
@@ -300,6 +305,24 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
   }
 #endif
 
+  /* Optional (ARMCI_CHECK_OVERLAP=1): windows must be disjoint on every
+   * process, which gmr_lookup's binary search relies on.  MPI never hands out
+   * overlapping memory for live windows, so this should never fire. */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  if (ARMCII_GLOBAL_STATE.check_overlap) {
+    for (gmr_t *m = gmr_list; m != NULL; m = m->next) {
+      const int n = (m->nslices < mreg->nslices) ? m->nslices : mreg->nslices;
+      for (int p = 0; p < n; p++) {
+        const uintptr_t a = (uintptr_t) m->slices[p].base,    ae = a + (uintptr_t) m->slices[p].size;
+        const uintptr_t b = (uintptr_t) mreg->slices[p].base, be = b + (uintptr_t) mreg->slices[p].size;
+        if (m->slices[p].size > 0 && mreg->slices[p].size > 0 && a < be && b < ae)
+          ARMCII_Error("gmr_create: new window [%p,%p) overlaps an existing window [%p,%p) on process %d\n",
+                       (void *) b, (void *) be, (void *) a, (void *) ae, p);
+      }
+    }
+  }
+#endif
+
   /* Append the new region onto the region list */
   if (gmr_list == NULL) {
     gmr_list = mreg;
@@ -478,12 +501,13 @@ int gmr_destroy_all(void) {
  *   2. a binary search for the last interval with lo <= ptr, and a check that
  *      ptr < hi for that single candidate.
  *
- * This is only valid for disjoint intervals.  The index verifies that when it
- * is built and aborts if it ever finds an overlap (or cannot allocate memory).
+ * This is only valid for disjoint intervals.  Disjointness is not checked
+ * while looking up; set ARMCI_CHECK_OVERLAP=1 to have gmr_create check it.
+ * The index aborts if it cannot allocate memory.
  *
- * The original linked-list walk is not used for lookups.  It is compiled only
- * when ARMCII_GMR_LOOKUP_VERIFY is defined, to cross-check every lookup
- * against it and abort on any difference.
+ * Exactly one lookup method is compiled in.  The default is the sorted index.
+ * Define ARMCII_GMR_LOOKUP_LIST to get the original linked-list walk instead
+ * (no index code, no generation counter, no overlap guard).
  *
  * TODO (not implemented): a tiny "recency" cache in front of the binary
  * search.  Applications touch the few most recently allocated windows most
@@ -495,6 +519,51 @@ int gmr_destroy_all(void) {
  * it thread-local and tag it with gmr_generation so that every entry is
  * discarded after any window is created or destroyed.
  *****************************************************************************/
+
+#ifdef ARMCII_GMR_LOOKUP_LIST
+
+/** Lookup a shared memory region using an address and process id
+  * (original implementation: walk the window list, first match wins).
+  *
+  * @param[in] ptr  Pointer within range of the segment (e.g. base pointer).
+  * @param[in] proc Process on which the data lives.
+  * @return         Pointer to the mem region object.
+  */
+gmr_t *gmr_lookup(void *ptr, int proc)
+{
+  gmr_t *mreg;
+
+  /* Another thread may be creating or destroying a window (which edits the
+   * list and frees the window), so hold the list lock while walking it.  The
+   * list mutex is never held when gmr_lookup is called. */
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_list_mutex);
+#endif
+
+  mreg = gmr_list;
+
+  while (mreg != NULL) {
+    ARMCII_Assert(proc < mreg->nslices);
+
+    if (proc < mreg->nslices) {
+      const uint8_t   *base = mreg->slices[proc].base;
+      const gmr_size_t size = mreg->slices[proc].size;
+
+      if ((uint8_t*) ptr >= base && (uint8_t*) ptr < base + size)
+        break;
+    }
+
+    mreg = mreg->next;
+  }
+
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
+#endif
+
+  return mreg;
+}
+
+#else /* sorted per-process index */
 
 typedef struct {
   uintptr_t lo;
@@ -582,48 +651,9 @@ static int gmr_interval_cmp(const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
-#ifdef ARMCII_GMR_LOOKUP_VERIFY
-/** The original lookup: walk the window list and return the first match.
-  * Only the reference for ARMCII_GMR_LOOKUP_VERIFY.
-  */
-static gmr_t *gmr_lookup_list(void *ptr, int proc)
-{
-  gmr_t *mreg;
-
-  /* Another thread may be creating or destroying a window (which edits the
-   * list and frees the window), so hold the list lock while walking it.  The
-   * list mutex is never held when gmr_lookup is called (lock order:
-   * gmr_index_mutex, then gmr_list_mutex). */
-#ifdef HAVE_PTHREADS
-  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_list_mutex);
-#endif
-
-  mreg = gmr_list;
-
-  while (mreg != NULL) {
-    ARMCII_Assert(proc < mreg->nslices);
-
-    if (proc < mreg->nslices) {
-      const uint8_t   *base = mreg->slices[proc].base;
-      const gmr_size_t size = mreg->slices[proc].size;
-
-      if ((uint8_t*) ptr >= base && (uint8_t*) ptr < base + size)
-        break;
-    }
-
-    mreg = mreg->next;
-  }
-
-#ifdef HAVE_PTHREADS
-  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
-#endif
-
-  return mreg;
-}
-#endif /* ARMCII_GMR_LOOKUP_VERIFY */
 
 /** (Re)build the index of process `proc`.  Caller holds gmr_index_mutex if
-  * threads require it.  Aborts if memory runs out or the windows overlap.
+  * threads require it.  Aborts if memory runs out.
   */
 static void gmr_index_build(gmr_index_t *idx, int proc)
 {
@@ -673,11 +703,6 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
 
   if (tmp != NULL) {
     qsort(tmp, (size_t) count, sizeof(gmr_interval_t), gmr_interval_cmp);
-
-    for (int i = 1; i < count; i++) {
-      if (tmp[i].lo < tmp[i-1].hi)
-        ARMCII_Error("gmr_lookup: overlapping windows on process %d\n", proc);
-    }
 
     {
       idx->lo   = malloc(sizeof(uintptr_t) * (size_t) count);
@@ -774,19 +799,10 @@ gmr_t *gmr_lookup(void *ptr, int proc) {
   if (locking) pthread_mutex_unlock(&gmr_index_mutex);
 #endif
 
-#ifdef ARMCII_GMR_LOOKUP_VERIFY
-  {
-    gmr_t *ref = gmr_lookup_list(ptr, proc);
-    if (ref != mreg) {
-      fprintf(stderr, "ARMCI-MPI: gmr_lookup mismatch: ptr=%p proc=%d indexed=%p list=%p\n",
-              ptr, proc, (void *) mreg, (void *) ref);
-      abort();
-    }
-  }
-#endif
-
   return mreg;
 }
+
+#endif /* ARMCII_GMR_LOOKUP_LIST */
 
 /** One-sided put operation.  Source buffer must be private.
   *

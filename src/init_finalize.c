@@ -274,6 +274,7 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 
   /* Check for debugging flags */
 
+  ARMCII_GLOBAL_STATE.check_overlap = ARMCII_Getenv_bool("ARMCI_CHECK_OVERLAP", 0);
   ARMCII_GLOBAL_STATE.debug_alloc = ARMCII_Getenv_bool("ARMCI_DEBUG_ALLOC", 0);
   {
     int junk;
