@@ -305,9 +305,11 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
   }
 #endif
 
-  /* Optional (ARMCI_CHECK_OVERLAP=1): windows must be disjoint on every
-   * process, which gmr_lookup's binary search relies on.  MPI never hands out
-   * overlapping memory for live windows, so this should never fire. */
+  /* Optional (ARMCI_CHECK_OVERLAP=1): within each target process, the slices
+   * of different windows must be disjoint, which gmr_lookup's binary search
+   * relies on.  Slices on different processes are in different address spaces
+   * and are never compared.  MPI never hands out overlapping memory for live
+   * windows, so this should never fire. */
 #ifndef ARMCII_GMR_LOOKUP_LIST
   if (ARMCII_GLOBAL_STATE.check_overlap) {
     for (gmr_t *m = gmr_list; m != NULL; m = m->next) {
