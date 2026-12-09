@@ -254,7 +254,8 @@ int main(int argc, char **argv)
       if (size < (long) (2 * sizeof(int))) continue;
       const long off = (size / 2) & ~((long) sizeof(int) - 1);
       ARMCI_Access_begin(wins[w].bases[me]);
-      const int got = *(int *) ((char *) wins[w].bases[me] + off);
+      int got;
+      memcpy(&got, (char *) wins[w].bases[me] + off, sizeof(int)); /* the window base need not be int-aligned */
       ARMCI_Access_end(wins[w].bases[me]);
       (void) writer;
       if (got != 0x5000 + w) {
