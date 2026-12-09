@@ -30,14 +30,30 @@ typedef struct gmr_s {
   MPI_Win                 window;         /* MPI Window for this GMR                                        */
   ARMCI_Group             group;          /* Copy of the ARMCI group on which this GMR was allocated        */
 
+#ifdef ARMCII_GMR_LOOKUP_LIST
   struct gmr_s           *prev;           /* Linked list pointers for GMR list                              */
   struct gmr_s           *next;
+#endif
   gmr_slice_t            *slices;         /* Array of GMR slices for this allocation                        */
   int                     nslices;
   bool                    unified;        /* separate/unified attribute of the window                       */
 } gmr_t;
 
+/* The set of live windows is kept either as a linked list (when the list
+ * lookup, ARMCII_GMR_LOOKUP_LIST, is selected) or as a flat array (default,
+ * used by the sorted-index lookup).  Exactly one exists.  Iterate over all
+ * windows with GMR_FOREACH(m), where `m` is a declared gmr_t * variable; it
+ * may be used with break/continue but must not be nested, and the set of
+ * windows must not change during the loop. */
+#ifdef ARMCII_GMR_LOOKUP_LIST
 extern gmr_t *gmr_list;
+#  define GMR_FOREACH(m) for ((m) = gmr_list; (m) != NULL; (m) = (m)->next)
+#else
+extern gmr_t **gmr_all;
+extern int     gmr_count;
+#  define GMR_FOREACH(m) \
+     for (int gmr_i_ = 0; gmr_i_ < gmr_count && (((m) = gmr_all[gmr_i_]), 1); gmr_i_++)
+#endif
 
 gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group);
 void   gmr_destroy(gmr_t *mreg, ARMCI_Group *group);

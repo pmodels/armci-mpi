@@ -63,11 +63,10 @@ void PARMCI_Barrier(void) {
   * @param[in] proc Process to target
   */
 void PARMCI_Fence(int proc) {
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
-  while (cur_mreg) {
+  GMR_FOREACH(cur_mreg) {
     gmr_flush(cur_mreg, proc, 0);
-    cur_mreg = cur_mreg->next;
   }
   return;
 }
@@ -86,11 +85,10 @@ void PARMCI_Fence(int proc) {
 /** Wait for remote completion on all one-sided operations.
   */
 void PARMCI_AllFence(void) {
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
-  while (cur_mreg) {
+  GMR_FOREACH(cur_mreg) {
     gmr_flushall(cur_mreg, 0);
-    cur_mreg = cur_mreg->next;
   }
   return;
 }
@@ -239,10 +237,9 @@ int ARMCII_Is_win_unified(MPI_Win win)
 /** Sync all windows
   */
 void ARMCII_Sync(void) {
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
-  while (cur_mreg) {
+  GMR_FOREACH(cur_mreg) {
     gmr_sync(cur_mreg);
-    cur_mreg = cur_mreg->next;
   }
 }

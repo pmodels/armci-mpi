@@ -12,9 +12,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef ARMCII_GMR_LOOKUP_LIST
 /** Linked list of shared memory regions.
   */
 gmr_t *gmr_list = NULL;
+#else
+/** Array of shared memory regions, in creation order. */
+gmr_t **gmr_all = NULL;
+int     gmr_count = 0;
+static int gmr_capacity = 0;
+#endif
 
 #ifdef HAVE_PTHREADS
 static pthread_mutex_t gmr_list_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -51,7 +58,8 @@ static void gmr_request_rma_begin(void)
 #endif
 
   if (ompi_request_rma_issued >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
-    for (gmr_t *mreg = gmr_list; mreg != NULL; mreg = mreg->next) {
+    gmr_t *mreg;
+    GMR_FOREACH(mreg) {
       MPI_Win_flush_local_all(mreg->window);
     }
     ompi_request_rma_issued = 0;
@@ -129,8 +137,10 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
                                     duplicated the group (communicator). */
 
   mreg->nslices        = world_nproc;
+#ifdef ARMCII_GMR_LOOKUP_LIST
   mreg->prev           = NULL;
   mreg->next           = NULL;
+#endif
   mreg->unified        = false;
 
   /* Allocate my slice of the GMR */
@@ -312,7 +322,8 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
    * windows, so this should never fire. */
 #ifndef ARMCII_GMR_LOOKUP_LIST
   if (ARMCII_GLOBAL_STATE.check_overlap) {
-    for (gmr_t *m = gmr_list; m != NULL; m = m->next) {
+    gmr_t *m;
+    GMR_FOREACH(m) {
       const int n = (m->nslices < mreg->nslices) ? m->nslices : mreg->nslices;
       for (int p = 0; p < n; p++) {
         const uintptr_t a = (uintptr_t) m->slices[p].base,    ae = a + (uintptr_t) m->slices[p].size;
@@ -326,6 +337,16 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
 #endif
 
   /* Append the new region onto the region list */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  if (gmr_count == gmr_capacity) {
+    const int newcap = (gmr_capacity == 0) ? 64 : 2 * gmr_capacity;
+    gmr_t **tmp = realloc(gmr_all, sizeof(gmr_t *) * (size_t) newcap);
+    if (tmp == NULL) ARMCII_Error("gmr_create: out of memory growing the window array\n");
+    gmr_all = tmp;
+    gmr_capacity = newcap;
+  }
+  gmr_all[gmr_count++] = mreg;
+#else
   if (gmr_list == NULL) {
     gmr_list = mreg;
 
@@ -338,6 +359,7 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
     parent->next = mreg;
     mreg->prev   = parent;
   }
+#endif
 
   /* The set of windows changed: invalidate the address lookup index. */
   gmr_index_invalidate();
@@ -410,6 +432,16 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
 #endif
 
   /* Remove from the list of mem regions */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  {
+    int i = 0;
+    while (i < gmr_count && gmr_all[i] != mreg) i++;
+    ARMCII_Assert(i < gmr_count);
+    /* Keep creation order. */
+    for (; i + 1 < gmr_count; i++) gmr_all[i] = gmr_all[i+1];
+    gmr_count--;
+  }
+#else
   if (mreg->prev == NULL) {
     ARMCII_Assert(gmr_list == mreg);
     gmr_list = mreg->next;
@@ -422,6 +454,7 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
     if (mreg->next != NULL)
       mreg->next->prev = mreg->prev;
   }
+#endif
 
   /* The set of windows changed: invalidate the address lookup index. */
   gmr_index_invalidate();
@@ -465,10 +498,20 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
 int gmr_destroy_all(void) {
   int count = 0;
 
+#ifdef ARMCII_GMR_LOOKUP_LIST
   while (gmr_list != NULL) {
     gmr_destroy(gmr_list, &gmr_list->group);
     count++;
   }
+#else
+  while (gmr_count > 0) {
+    gmr_destroy(gmr_all[0], &gmr_all[0]->group);
+    count++;
+  }
+  free(gmr_all);
+  gmr_all = NULL;
+  gmr_capacity = 0;
+#endif
 
   gmr_index_free();
 
@@ -673,7 +716,8 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
   idx->env_lo  = 0;
   idx->env_hi  = 0;
 
-  for (gmr_t *m = gmr_list; m != NULL; m = m->next) {
+  gmr_t *m;
+  GMR_FOREACH(m) {
     if (proc < m->nslices && m->slices[proc].size > 0) count++;
   }
 
@@ -683,7 +727,8 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
       ARMCII_Error("gmr_lookup: out of memory building the window index\n");
     } else {
       int k = 0;
-      for (gmr_t *m = gmr_list; m != NULL && k < count; m = m->next) {
+      GMR_FOREACH(m) {
+        if (k >= count) break;
         if (proc < m->nslices && m->slices[proc].size > 0) {
           const uintptr_t lo = (uintptr_t) m->slices[proc].base;
           const uintptr_t hi = lo + (uintptr_t) m->slices[proc].size;
