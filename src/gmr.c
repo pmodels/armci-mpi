@@ -590,7 +590,17 @@ static int gmr_interval_cmp(const void *a, const void *b)
   */
 static gmr_t *gmr_lookup_list(void *ptr, int proc)
 {
-  gmr_t *mreg = gmr_list;
+  gmr_t *mreg;
+
+  /* Another thread may be creating or destroying a window (which edits the
+   * list and frees the window), so hold the list lock while walking it.  The
+   * list mutex is never held when gmr_lookup is called (lock order:
+   * gmr_index_mutex, then gmr_list_mutex). */
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_list_mutex);
+#endif
+
+  mreg = gmr_list;
 
   while (mreg != NULL) {
     ARMCII_Assert(proc < mreg->nslices);
@@ -605,6 +615,10 @@ static gmr_t *gmr_lookup_list(void *ptr, int proc)
 
     mreg = mreg->next;
   }
+
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
+#endif
 
   return mreg;
 }
