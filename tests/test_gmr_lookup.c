@@ -129,8 +129,11 @@ static void verify(const char *when)
 
   refresh_ids();
 
+  /* Probe the edges of every window we ever created, live or freed.  A freed
+   * window's addresses must stop resolving (unless the memory was reused by a
+   * live window, which the oracle accounts for); this catches a stale index. */
   for (int w = 0; w < nwins; w++) {
-    if (!wins[w].live) continue;
+    if (wins[w].bases == NULL) continue;
     for (int p = 0; p < nproc; p++) {
       const long size = wins[w].sizes[p];
       if (size <= 0) continue;
