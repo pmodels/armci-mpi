@@ -479,13 +479,11 @@ int gmr_destroy_all(void) {
  *      ptr < hi for that single candidate.
  *
  * This is only valid for disjoint intervals.  The index verifies that when it
- * is built; if it ever finds an overlap (or cannot allocate memory) it marks
- * that process "overlap" and lookups for it use the original linked-list walk
- * (first match in list order), so the result never differs from the original
- * implementation.
+ * is built and aborts if it ever finds an overlap (or cannot allocate memory).
  *
- * Define ARMCII_GMR_LOOKUP_VERIFY to cross-check every lookup against the
- * original linked-list walk and abort on any difference.
+ * The original linked-list walk is not used for lookups.  It is compiled only
+ * when ARMCII_GMR_LOOKUP_VERIFY is defined, to cross-check every lookup
+ * against it and abort on any difference.
  *
  * TODO (not implemented): a tiny "recency" cache in front of the binary
  * search.  Applications touch the few most recently allocated windows most
@@ -506,7 +504,6 @@ typedef struct {
 
 typedef struct {
   unsigned long gen;      /* gmr_generation this index was built for (0 = never) */
-  int           overlap;  /* intervals not disjoint / out of memory: use the list walk */
   int           n;        /* number of non-empty windows on this process       */
   uintptr_t     env_lo;   /* envelope of all intervals: [env_lo, env_hi)       */
   uintptr_t     env_hi;
@@ -585,8 +582,9 @@ static int gmr_interval_cmp(const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
+#ifdef ARMCII_GMR_LOOKUP_VERIFY
 /** The original lookup: walk the window list and return the first match.
-  * Kept as the fallback and as the reference for ARMCII_GMR_LOOKUP_VERIFY.
+  * Only the reference for ARMCII_GMR_LOOKUP_VERIFY.
   */
 static gmr_t *gmr_lookup_list(void *ptr, int proc)
 {
@@ -622,10 +620,10 @@ static gmr_t *gmr_lookup_list(void *ptr, int proc)
 
   return mreg;
 }
+#endif /* ARMCII_GMR_LOOKUP_VERIFY */
 
 /** (Re)build the index of process `proc`.  Caller holds gmr_index_mutex if
-  * threads require it.  Never fails: on any problem the index is marked
-  * "overlap" and lookups fall back to the list walk.
+  * threads require it.  Aborts if memory runs out or the windows overlap.
   */
 static void gmr_index_build(gmr_index_t *idx, int proc)
 {
@@ -642,7 +640,6 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
   free(idx->hi);   idx->hi   = NULL;
   free(idx->mreg); idx->mreg = NULL;
   idx->n       = 0;
-  idx->overlap = 0;
   idx->env_lo  = 0;
   idx->env_hi  = 0;
 
@@ -653,14 +650,14 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
   if (count > 0) {
     tmp = malloc(sizeof(gmr_interval_t) * (size_t) count);
     if (tmp == NULL) {
-      idx->overlap = 1;
+      ARMCII_Error("gmr_lookup: out of memory building the window index\n");
     } else {
       int k = 0;
       for (gmr_t *m = gmr_list; m != NULL && k < count; m = m->next) {
         if (proc < m->nslices && m->slices[proc].size > 0) {
           const uintptr_t lo = (uintptr_t) m->slices[proc].base;
           const uintptr_t hi = lo + (uintptr_t) m->slices[proc].size;
-          if (hi < lo) idx->overlap = 1;  /* address wrap-around */
+          if (hi < lo) ARMCII_Error("gmr_lookup: window address range wraps around\n");
           tmp[k].lo   = lo;
           tmp[k].hi   = hi;
           tmp[k].mreg = m;
@@ -674,22 +671,20 @@ static void gmr_index_build(gmr_index_t *idx, int proc)
   if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
 #endif
 
-  if (tmp != NULL && !idx->overlap) {
+  if (tmp != NULL) {
     qsort(tmp, (size_t) count, sizeof(gmr_interval_t), gmr_interval_cmp);
 
     for (int i = 1; i < count; i++) {
-      if (tmp[i].lo < tmp[i-1].hi) idx->overlap = 1;
+      if (tmp[i].lo < tmp[i-1].hi)
+        ARMCII_Error("gmr_lookup: overlapping windows on process %d\n", proc);
     }
 
-    if (!idx->overlap) {
+    {
       idx->lo   = malloc(sizeof(uintptr_t) * (size_t) count);
       idx->hi   = malloc(sizeof(uintptr_t) * (size_t) count);
       idx->mreg = malloc(sizeof(gmr_t *)   * (size_t) count);
       if (idx->lo == NULL || idx->hi == NULL || idx->mreg == NULL) {
-        free(idx->lo);   idx->lo   = NULL;
-        free(idx->hi);   idx->hi   = NULL;
-        free(idx->mreg); idx->mreg = NULL;
-        idx->overlap = 1;
+        ARMCII_Error("gmr_lookup: out of memory building the window index\n");
       } else {
         for (int i = 0; i < count; i++) {
           idx->lo[i]   = tmp[i].lo;
@@ -722,7 +717,7 @@ static gmr_t *gmr_lookup_indexed(void *ptr, int proc)
     gmr_index_table = calloc((size_t) nproc, sizeof(gmr_index_t *));
     if (gmr_index_table == NULL) {
       gmr_index_table_size = 0;
-      return gmr_lookup_list(ptr, proc);
+      ARMCII_Error("gmr_lookup: out of memory allocating the window index\n");
     }
     gmr_index_table_size = nproc;
   }
@@ -730,15 +725,13 @@ static gmr_t *gmr_lookup_indexed(void *ptr, int proc)
   gmr_index_t *idx = gmr_index_table[proc];
   if (idx == NULL) {
     idx = calloc(1, sizeof(gmr_index_t));
-    if (idx == NULL) return gmr_lookup_list(ptr, proc);
+    if (idx == NULL) ARMCII_Error("gmr_lookup: out of memory allocating the window index\n");
     gmr_index_table[proc] = idx;
   }
 
   if (idx->gen != GMR_GEN_LOAD()) {
     gmr_index_build(idx, proc);
   }
-
-  if (idx->overlap) return gmr_lookup_list(ptr, proc);
 
   const uintptr_t p = (uintptr_t) ptr;
 
