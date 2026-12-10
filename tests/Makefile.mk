@@ -29,6 +29,8 @@ check_PROGRAMS += tests/test_onesided         \
                   tests/test_igop             \
                   tests/test_rmw_fadd         \
                   tests/test_parmci           \
+                  tests/test_gmr_lookup       \
+                  tests/test_gmr_lookup_threads \
                   # end
 
 TESTS          += tests/test_onesided         \
@@ -54,6 +56,8 @@ TESTS          += tests/test_onesided         \
                   tests/test_igop             \
                   tests/test_rmw_fadd         \
                   tests/test_parmci           \
+                  tests/test_gmr_lookup       \
+                  tests/test_gmr_lookup_threads \
                   # end
 
 XFAIL_TESTS    += tests/test_assert           \
@@ -61,6 +65,8 @@ XFAIL_TESTS    += tests/test_assert           \
                   # end
 
 tests_test_onesided_LDADD = libarmci.la
+tests_test_gmr_lookup_LDADD = libarmci.la
+tests_test_gmr_lookup_threads_LDADD = libarmci.la $(PTHREAD_LIBS)
 tests_test_onesided_shared_LDADD = libarmci.la
 tests_test_onesided_shared_dla_LDADD = libarmci.la
 tests_test_mutex_LDADD = libarmci.la

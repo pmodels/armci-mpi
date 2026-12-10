@@ -135,6 +135,12 @@ Boolean environment variables are enabled when set to a value beginning with
 
   Enable extra status output from ARMCI-MPI.
 
+`ARMCI_CHECK_OVERLAP` (boolean)
+
+  Abort in window creation if a new window overlaps an existing one on the
+  same target process (slices on different processes are never compared).  This never happens with MPI-allocated windows; the address lookup
+  relies on it.  Costs O(windows x processes) per creation.  Default off.
+
 `ARMCI_DEBUG_ALLOC` (boolean)
 
   Turn on extra shared allocation debugging.

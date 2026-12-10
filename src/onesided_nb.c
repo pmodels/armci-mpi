@@ -280,19 +280,17 @@ int PARMCI_Wait(armci_hdl_t* handle)
 
 #else
 
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
   if(handle->aggregate > 0) {
-    while (cur_mreg) {
+    GMR_FOREACH(cur_mreg) {
       gmr_flushall(cur_mreg, 1); /* local only */
-      cur_mreg = cur_mreg->next;
     }
   }
   else {
     int proc = handle->target;
-    while (cur_mreg) {
+    GMR_FOREACH(cur_mreg) {
       gmr_flush(cur_mreg, proc, 1); /* local only */
-      cur_mreg = cur_mreg->next;
     }
   }
 
@@ -389,11 +387,10 @@ int PARMCI_Test(armci_hdl_t* handle)
   */
 int PARMCI_WaitProc(int proc)
 {
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
-  while (cur_mreg) {
+  GMR_FOREACH(cur_mreg) {
     gmr_flush(cur_mreg, proc, 1); /* local only */
-    cur_mreg = cur_mreg->next;
   }
   return 0;
 }
@@ -413,11 +410,10 @@ int PARMCI_WaitProc(int proc)
   */
 int PARMCI_WaitAll(void)
 {
-  gmr_t *cur_mreg = gmr_list;
+  gmr_t *cur_mreg;
 
-  while (cur_mreg) {
+  GMR_FOREACH(cur_mreg) {
     gmr_flushall(cur_mreg, 1); /* local only */
-    cur_mreg = cur_mreg->next;
   }
   return 0;
 }

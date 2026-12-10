@@ -8,12 +8,32 @@
 #include <debug.h>
 #include <gmr.h>
 
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef ARMCII_GMR_LOOKUP_LIST
 /** Linked list of shared memory regions.
   */
 gmr_t *gmr_list = NULL;
+#else
+/** Array of shared memory regions, in creation order. */
+gmr_t **gmr_all = NULL;
+int     gmr_count = 0;
+static int gmr_capacity = 0;
+#endif
 
 #ifdef HAVE_PTHREADS
 static pthread_mutex_t gmr_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+/* Address -> window lookup index; see gmr_lookup() below. */
+#ifdef ARMCII_GMR_LOOKUP_LIST
+#  define gmr_index_invalidate() ((void) 0)
+#  define gmr_index_free()       ((void) 0)
+#else
+static void gmr_index_invalidate(void);
+static void gmr_index_free(void);
 #endif
 
 #ifdef USE_RMA_REQUESTS
@@ -38,7 +58,8 @@ static void gmr_request_rma_begin(void)
 #endif
 
   if (ompi_request_rma_issued >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
-    for (gmr_t *mreg = gmr_list; mreg != NULL; mreg = mreg->next) {
+    gmr_t *mreg;
+    GMR_FOREACH(mreg) {
       MPI_Win_flush_local_all(mreg->window);
     }
     ompi_request_rma_issued = 0;
@@ -116,8 +137,10 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
                                     duplicated the group (communicator). */
 
   mreg->nslices        = world_nproc;
+#ifdef ARMCII_GMR_LOOKUP_LIST
   mreg->prev           = NULL;
   mreg->next           = NULL;
+#endif
   mreg->unified        = false;
 
   /* Allocate my slice of the GMR */
@@ -292,7 +315,38 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
   }
 #endif
 
+  /* Optional (ARMCI_CHECK_OVERLAP=1): within each target process, the slices
+   * of different windows must be disjoint, which gmr_lookup's binary search
+   * relies on.  Slices on different processes are in different address spaces
+   * and are never compared.  MPI never hands out overlapping memory for live
+   * windows, so this should never fire. */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  if (ARMCII_GLOBAL_STATE.check_overlap) {
+    gmr_t *m;
+    GMR_FOREACH(m) {
+      const int n = (m->nslices < mreg->nslices) ? m->nslices : mreg->nslices;
+      for (int p = 0; p < n; p++) {
+        const uintptr_t a = (uintptr_t) m->slices[p].base,    ae = a + (uintptr_t) m->slices[p].size;
+        const uintptr_t b = (uintptr_t) mreg->slices[p].base, be = b + (uintptr_t) mreg->slices[p].size;
+        if (m->slices[p].size > 0 && mreg->slices[p].size > 0 && a < be && b < ae)
+          ARMCII_Error("gmr_create: new window [%p,%p) overlaps an existing window [%p,%p) on process %d\n",
+                       (void *) b, (void *) be, (void *) a, (void *) ae, p);
+      }
+    }
+  }
+#endif
+
   /* Append the new region onto the region list */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  if (gmr_count == gmr_capacity) {
+    const int newcap = (gmr_capacity == 0) ? 64 : 2 * gmr_capacity;
+    gmr_t **tmp = realloc(gmr_all, sizeof(gmr_t *) * (size_t) newcap);
+    if (tmp == NULL) ARMCII_Error("gmr_create: out of memory growing the window array\n");
+    gmr_all = tmp;
+    gmr_capacity = newcap;
+  }
+  gmr_all[gmr_count++] = mreg;
+#else
   if (gmr_list == NULL) {
     gmr_list = mreg;
 
@@ -305,6 +359,10 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
     parent->next = mreg;
     mreg->prev   = parent;
   }
+#endif
+
+  /* The set of windows changed: invalidate the address lookup index. */
+  gmr_index_invalidate();
 
 #ifdef HAVE_PTHREADS
   if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
@@ -374,6 +432,16 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
 #endif
 
   /* Remove from the list of mem regions */
+#ifndef ARMCII_GMR_LOOKUP_LIST
+  {
+    int i = 0;
+    while (i < gmr_count && gmr_all[i] != mreg) i++;
+    ARMCII_Assert(i < gmr_count);
+    /* Keep creation order. */
+    for (; i + 1 < gmr_count; i++) gmr_all[i] = gmr_all[i+1];
+    gmr_count--;
+  }
+#else
   if (mreg->prev == NULL) {
     ARMCII_Assert(gmr_list == mreg);
     gmr_list = mreg->next;
@@ -386,6 +454,10 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
     if (mreg->next != NULL)
       mreg->next->prev = mreg->prev;
   }
+#endif
+
+  /* The set of windows changed: invalidate the address lookup index. */
+  gmr_index_invalidate();
 
 #ifdef HAVE_PTHREADS
   if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
@@ -426,29 +498,105 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
 int gmr_destroy_all(void) {
   int count = 0;
 
+#ifdef ARMCII_GMR_LOOKUP_LIST
   while (gmr_list != NULL) {
     gmr_destroy(gmr_list, &gmr_list->group);
     count++;
   }
+#else
+  while (gmr_count > 0) {
+    gmr_destroy(gmr_all[0], &gmr_all[0]->group);
+    count++;
+  }
+  free(gmr_all);
+  gmr_all = NULL;
+  gmr_capacity = 0;
+#endif
+
+  gmr_index_free();
 
   return count;
 }
 
-/** Lookup a shared memory region using an address and process id.
+/*****************************************************************************
+ * Address -> window lookup
+ *
+ * gmr_lookup(ptr, proc) finds the window whose slice on process `proc`
+ * contains the address `ptr`.  It is on the critical path of every ARMCI
+ * operation (and is called for private source/destination buffers too, which
+ * usually miss), so it must be cheap even when the caches are cold.
+ *
+ * The windows of a given process are allocated by MPI_Win_allocate,
+ * MPI_Alloc_mem or memkind, which never return overlapping live memory, so
+ * the non-empty slices on one process form a set of disjoint intervals.  The
+ * intervals differ per target process (each process has its own address
+ * space), so there is one index per target process, built lazily the first
+ * time that process is looked up and rebuilt after any window is created or
+ * destroyed.  Creation and destruction are collective and expensive, so
+ * invalidating there costs nothing measurable.
+ *
+ * Each per-process index is a set of dense, contiguous arrays sorted by base
+ * address:
+ *
+ *   lo[i], hi[i]  half-open interval [lo, hi) of the i-th window
+ *   mreg[i]       the window
+ *
+ * plus the envelope [env_lo, env_hi) of all of them.  A lookup is
+ *   1. an O(1) envelope check, which rejects most private buffers;
+ *   2. a binary search for the last interval with lo <= ptr, and a check that
+ *      ptr < hi for that single candidate.
+ *
+ * This is only valid for disjoint intervals.  Disjointness is not checked
+ * while looking up; set ARMCI_CHECK_OVERLAP=1 to have gmr_create check it.
+ * The index aborts if it cannot allocate memory.
+ *
+ * Exactly one lookup method is compiled in.  The default is the sorted index.
+ * Define ARMCII_GMR_LOOKUP_LIST to get the original linked-list walk instead
+ * (no index code, no generation counter, no overlap guard).
+ *
+ * TODO (not implemented): a tiny "recency" cache in front of the binary
+ * search.  Applications touch the few most recently allocated windows most
+ * often, so remembering the last handful of hits, e.g. as an array of
+ * { proc, lo, hi, gmr_t * } that fits in one or two cache lines, would make a
+ * hot hit one cache line instead of a binary search.  It must NOT be a shared
+ * mutable array under MPI_THREAD_MULTIPLE (entries are larger than one atomic
+ * word, so readers could see a torn entry and return the wrong window).  Make
+ * it thread-local and tag it with gmr_generation so that every entry is
+ * discarded after any window is created or destroyed.
+ *****************************************************************************/
+
+#ifdef HAVE_PTHREADS
+static int gmr_lookup_locking(void)
+{
+  return ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE;
+}
+#endif
+
+#ifdef ARMCII_GMR_LOOKUP_LIST
+
+/** Lookup a shared memory region using an address and process id
+  * (original implementation: walk the window list, first match wins).
   *
   * @param[in] ptr  Pointer within range of the segment (e.g. base pointer).
   * @param[in] proc Process on which the data lives.
   * @return         Pointer to the mem region object.
   */
-gmr_t *gmr_lookup(void *ptr, int proc) {
+gmr_t *gmr_lookup(void *ptr, int proc)
+{
   gmr_t *mreg;
+
+  /* Another thread may be creating or destroying a window (which edits the
+   * list and frees the window), so hold the list lock while walking it.  The
+   * list mutex is never held when gmr_lookup is called. */
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_list_mutex);
+#endif
 
   mreg = gmr_list;
 
   while (mreg != NULL) {
     ARMCII_Assert(proc < mreg->nslices);
 
-    /* Jeff: Why is uint8_t used here?  .base is (void*). */
     if (proc < mreg->nslices) {
       const uint8_t   *base = mreg->slices[proc].base;
       const gmr_size_t size = mreg->slices[proc].size;
@@ -460,9 +608,246 @@ gmr_t *gmr_lookup(void *ptr, int proc) {
     mreg = mreg->next;
   }
 
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
+#endif
+
   return mreg;
 }
 
+#else /* sorted per-process index */
+
+typedef struct {
+  uintptr_t lo;
+  uintptr_t hi;
+  gmr_t    *mreg;
+} gmr_interval_t;
+
+typedef struct {
+  unsigned long gen;      /* gmr_generation this index was built for (0 = never) */
+  int           n;        /* number of non-empty windows on this process       */
+  uintptr_t     env_lo;   /* envelope of all intervals: [env_lo, env_hi)       */
+  uintptr_t     env_hi;
+  uintptr_t    *lo;
+  uintptr_t    *hi;
+  gmr_t       **mreg;
+} gmr_index_t;
+
+/* One index per target process, indexed by world rank; allocated lazily. */
+static gmr_index_t **gmr_index_table = NULL;
+static int           gmr_index_table_size = 0;
+
+/* Incremented whenever the set of windows changes (always starts above 0). */
+static unsigned long gmr_generation = 1;
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define GMR_GEN_LOAD()   __atomic_load_n(&gmr_generation, __ATOMIC_ACQUIRE)
+#  define GMR_GEN_BUMP()   ((void) __atomic_add_fetch(&gmr_generation, 1, __ATOMIC_RELEASE))
+#else
+#  define GMR_GEN_LOAD()   (gmr_generation)
+#  define GMR_GEN_BUMP()   (++gmr_generation)
+#endif
+
+#ifdef HAVE_PTHREADS
+/* Protects gmr_index_table and everything it points to.  It is separate from
+ * gmr_list_mutex, which can be held across MPI calls in the request-based RMA
+ * path.  Lock order: gmr_index_mutex, then gmr_list_mutex. */
+static pthread_mutex_t gmr_index_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void gmr_index_invalidate(void)
+{
+  GMR_GEN_BUMP();
+}
+
+static void gmr_index_release(gmr_index_t *idx)
+{
+  if (idx != NULL) {
+    free(idx->lo);
+    free(idx->hi);
+    free(idx->mreg);
+    free(idx);
+  }
+}
+
+/* Free every per-process index (finalize).  A later lookup rebuilds lazily. */
+static void gmr_index_free(void)
+{
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_index_mutex);
+#endif
+  for (int i = 0; i < gmr_index_table_size; i++) {
+    gmr_index_release(gmr_index_table[i]);
+  }
+  free(gmr_index_table);
+  gmr_index_table = NULL;
+  gmr_index_table_size = 0;
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_index_mutex);
+#endif
+}
+
+static int gmr_interval_cmp(const void *a, const void *b)
+{
+  const uintptr_t x = ((const gmr_interval_t *) a)->lo;
+  const uintptr_t y = ((const gmr_interval_t *) b)->lo;
+  return (x > y) - (x < y);
+}
+
+
+/** (Re)build the index of process `proc`.  Caller holds gmr_index_mutex if
+  * threads require it.  Aborts if memory runs out.
+  */
+static void gmr_index_build(gmr_index_t *idx, int proc)
+{
+  gmr_interval_t *tmp = NULL;
+  int count = 0;
+
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_lock(&gmr_list_mutex);
+#endif
+
+  idx->gen = GMR_GEN_LOAD();
+
+  free(idx->lo);   idx->lo   = NULL;
+  free(idx->hi);   idx->hi   = NULL;
+  free(idx->mreg); idx->mreg = NULL;
+  idx->n       = 0;
+  idx->env_lo  = 0;
+  idx->env_hi  = 0;
+
+  gmr_t *m;
+  GMR_FOREACH(m) {
+    if (proc < m->nslices && m->slices[proc].size > 0) count++;
+  }
+
+  if (count > 0) {
+    tmp = malloc(sizeof(gmr_interval_t) * (size_t) count);
+    if (tmp == NULL) {
+      ARMCII_Error("gmr_lookup: out of memory building the window index\n");
+    } else {
+      int k = 0;
+      GMR_FOREACH(m) {
+        if (k >= count) break;
+        if (proc < m->nslices && m->slices[proc].size > 0) {
+          const uintptr_t lo = (uintptr_t) m->slices[proc].base;
+          const uintptr_t hi = lo + (uintptr_t) m->slices[proc].size;
+          if (hi < lo) ARMCII_Error("gmr_lookup: window address range wraps around\n");
+          tmp[k].lo   = lo;
+          tmp[k].hi   = hi;
+          tmp[k].mreg = m;
+          k++;
+        }
+      }
+    }
+  }
+
+#ifdef HAVE_PTHREADS
+  if (gmr_lookup_locking()) pthread_mutex_unlock(&gmr_list_mutex);
+#endif
+
+  if (tmp != NULL) {
+    qsort(tmp, (size_t) count, sizeof(gmr_interval_t), gmr_interval_cmp);
+
+    {
+      idx->lo   = malloc(sizeof(uintptr_t) * (size_t) count);
+      idx->hi   = malloc(sizeof(uintptr_t) * (size_t) count);
+      idx->mreg = malloc(sizeof(gmr_t *)   * (size_t) count);
+      if (idx->lo == NULL || idx->hi == NULL || idx->mreg == NULL) {
+        ARMCII_Error("gmr_lookup: out of memory building the window index\n");
+      } else {
+        for (int i = 0; i < count; i++) {
+          idx->lo[i]   = tmp[i].lo;
+          idx->hi[i]   = tmp[i].hi;
+          idx->mreg[i] = tmp[i].mreg;
+        }
+        idx->n      = count;
+        idx->env_lo = tmp[0].lo;
+        idx->env_hi = tmp[count-1].hi;
+      }
+    }
+  }
+
+  free(tmp);
+}
+
+/** Index-based lookup.  Caller holds gmr_index_mutex if threads require it. */
+static gmr_t *gmr_lookup_indexed(void *ptr, int proc)
+{
+  const int nproc = ARMCI_GROUP_WORLD.size;
+
+  ARMCII_Assert(proc < nproc);
+
+  /* Same result as the list walk for an out-of-range process: nothing. */
+  if (proc < 0 || proc >= nproc) return NULL;
+
+  if (gmr_index_table_size != nproc) {
+    for (int i = 0; i < gmr_index_table_size; i++) gmr_index_release(gmr_index_table[i]);
+    free(gmr_index_table);
+    gmr_index_table = calloc((size_t) nproc, sizeof(gmr_index_t *));
+    if (gmr_index_table == NULL) {
+      gmr_index_table_size = 0;
+      ARMCII_Error("gmr_lookup: out of memory allocating the window index\n");
+    }
+    gmr_index_table_size = nproc;
+  }
+
+  gmr_index_t *idx = gmr_index_table[proc];
+  if (idx == NULL) {
+    idx = calloc(1, sizeof(gmr_index_t));
+    if (idx == NULL) ARMCII_Error("gmr_lookup: out of memory allocating the window index\n");
+    gmr_index_table[proc] = idx;
+  }
+
+  if (idx->gen != GMR_GEN_LOAD()) {
+    gmr_index_build(idx, proc);
+  }
+
+  const uintptr_t p = (uintptr_t) ptr;
+
+  /* 1. Envelope: most private (non-window) buffers are rejected here. */
+  if (idx->n == 0 || p < idx->env_lo || p >= idx->env_hi) return NULL;
+
+  /* (A recency cache would be checked here; see the TODO above.) */
+
+  /* 2. Binary search for the number of windows with lo <= p. */
+  int first = 0, last = idx->n;
+  while (first < last) {
+    const int mid = first + (last - first) / 2;
+    if (idx->lo[mid] <= p) first = mid + 1;
+    else                   last  = mid;
+  }
+  if (first == 0) return NULL;
+
+  /* The windows are disjoint, so the only candidate is the last one that
+   * starts at or before p. */
+  return (p < idx->hi[first-1]) ? idx->mreg[first-1] : NULL;
+}
+
+/** Lookup a shared memory region using an address and process id.
+  *
+  * @param[in] ptr  Pointer within range of the segment (e.g. base pointer).
+  * @param[in] proc Process on which the data lives.
+  * @return         Pointer to the mem region object.
+  */
+gmr_t *gmr_lookup(void *ptr, int proc) {
+  gmr_t *mreg;
+
+#ifdef HAVE_PTHREADS
+  const int locking = gmr_lookup_locking();
+  if (locking) pthread_mutex_lock(&gmr_index_mutex);
+#endif
+
+  mreg = gmr_lookup_indexed(ptr, proc);
+
+#ifdef HAVE_PTHREADS
+  if (locking) pthread_mutex_unlock(&gmr_index_mutex);
+#endif
+
+  return mreg;
+}
+
+#endif /* ARMCII_GMR_LOOKUP_LIST */
 
 /** One-sided put operation.  Source buffer must be private.
   *
