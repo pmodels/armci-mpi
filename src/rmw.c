@@ -37,6 +37,34 @@
   * @param[in]  value Value to add to remote location (ignored for swap).
   * @param[in]  proc  Process rank for the target buffer.
   */
+/* ARMCI_RMW_TRACE=1: count read-modify-writes per target address and print the
+ * table (which window, how large, how often) at ARMCI_Finalize.  It tells what
+ * memory the application's atomic counters live in. */
+#define RMW_TRACE_MAX 32
+static struct { void *addr; int proc; int op; unsigned long count; unsigned long slice; void *mreg; } rmw_trace[RMW_TRACE_MAX];
+static int rmw_trace_n = 0;
+
+static void rmw_trace_add(int op, void *prem, int proc, gmr_t *m)
+{
+  for (int i = 0; i < rmw_trace_n; i++) {
+    if (rmw_trace[i].addr == prem && rmw_trace[i].proc == proc && rmw_trace[i].op == op) { rmw_trace[i].count++; return; }
+  }
+  if (rmw_trace_n < RMW_TRACE_MAX) {
+    rmw_trace[rmw_trace_n].addr = prem; rmw_trace[rmw_trace_n].proc = proc; rmw_trace[rmw_trace_n].op = op;
+    rmw_trace[rmw_trace_n].count = 1; rmw_trace[rmw_trace_n].mreg = m;
+    rmw_trace[rmw_trace_n].slice = (unsigned long) m->slices[proc].size;
+    rmw_trace_n++;
+  }
+}
+
+void ARMCII_Rmw_trace_report(void)
+{
+  for (int i = 0; i < rmw_trace_n; i++)
+    printf("[%d] RMW_TRACE op=%d target=%d addr=%p window=%p slice_size=%lu count=%lu\n", ARMCI_GROUP_WORLD.rank,
+           rmw_trace[i].op, rmw_trace[i].proc, rmw_trace[i].addr, rmw_trace[i].mreg, rmw_trace[i].slice, rmw_trace[i].count);
+  fflush(stdout);
+}
+
 int PARMCI_Rmw(int op, void *ploc, void *prem, int value, int proc)
 {
   int is_swap = 0, is_long = 0;
@@ -53,6 +81,8 @@ int PARMCI_Rmw(int op, void *ploc, void *prem, int value, int proc)
   dst_mreg = gmr_lookup(prem, proc);
 
   ARMCII_Assert_msg(dst_mreg != NULL, "Invalid remote pointer");
+
+  if (ARMCII_GLOBAL_STATE.rmw_trace) rmw_trace_add(op, prem, proc, dst_mreg);
 
   if (op == ARMCI_SWAP_LONG || op == ARMCI_FETCH_AND_ADD_LONG) {
     is_long = 1;
