@@ -18,9 +18,9 @@
   *
   *   StlListRegistry  the same walk over a std::list.
   *
-  *   PoolRegistry   for pool mode (gmr_pool.cc): there is exactly one window,
+  *   PoolRegistry   for pool mode (gmr_pool.cc): there are two windows,
   *                  created at ARMCI_Init, and every allocation lives inside
-  *                  it, so lookup is a single range check.  Needs a shm limit
+  *                  one of them, so lookup is two range checks at most.  Needs a shm limit
   *                  set before ARMCI_Init; without one, "pool" falls back to
   *                  "index" with a warning.
   *
@@ -304,12 +304,13 @@ private:
 
 /* ------------------------------------------------------------------------- */
 
-/* Pool mode: the registry holds the one pool window (see gmr_pool.cc).  It is
- * added at ARMCI_Init and removed at ARMCI_Finalize, so nothing here changes
- * while the application runs and no lock is needed. */
+/* Pool mode: the registry holds the pool's windows (see gmr_pool.cc): the big
+ * one, and optionally a small one for tiny allocations.  They are added at
+ * ARMCI_Init and removed at ARMCI_Finalize, so nothing here changes while the
+ * application runs and no lock is needed. */
 class PoolRegistry : public Registry {
 public:
-  PoolRegistry() : pool(NULL) {}
+  PoolRegistry() : nwin(0) { win[0] = win[1] = NULL; }
 
   virtual void destroy() {
     finish();
@@ -320,37 +321,48 @@ public:
   virtual const char *name() const { return "pool"; }
 
   virtual void add(gmr_t *m) {
-    ARMCII_Assert_msg(pool == NULL, "ARMCI_GMR_LOOKUP=pool: there can be only one window\n");
-    pool = m;
+    ARMCII_Assert_msg(nwin < 2, "ARMCI_GMR_LOOKUP=pool: there can be only two windows\n");
+    win[nwin++] = m;
   }
 
   virtual void remove(gmr_t *m) {
-    ARMCII_Assert(pool == m);
-    pool = NULL;
+    for (int i = 0; i < nwin; i++) {
+      if (win[i] == m) {
+        win[i] = win[nwin-1];
+        win[--nwin] = NULL;
+        return;
+      }
+    }
+    ARMCII_Assert_msg(0, "gmr registry: removing an unknown window\n");
   }
 
   virtual gmr_t *lookup(void *ptr, int proc) {
-    if (pool == NULL || proc < 0 || proc >= pool->nslices) return NULL;
+    for (int i = 0; i < nwin; i++) {
+      gmr_t *m = win[i];
+      if (proc < 0 || proc >= m->nslices) return NULL;
 
-    /* One unsigned compare: ptr below base wraps around to a huge value. */
-    const uintptr_t off = (uintptr_t) ptr - (uintptr_t) pool->slices[proc].base;
-    if (off >= (uintptr_t) pool->slices[proc].size) return NULL;
+      /* One unsigned compare: ptr below base wraps around to a huge value. */
+      const uintptr_t off = (uintptr_t) ptr - (uintptr_t) m->slices[proc].base;
+      if (off >= (uintptr_t) m->slices[proc].size) continue;
 
-    /* Optional (ARMCI_CHECK_POINTERS=1): inside the slab, but is it inside a
-     * live allocation? */
-    if (ARMCII_GLOBAL_STATE.check_pointers && !gmr_pool_valid(ptr, proc)) return NULL;
+      /* Optional (ARMCI_CHECK_POINTERS=1): inside the slab, but is it inside a
+       * live allocation? */
+      if (ARMCII_GLOBAL_STATE.check_pointers && !gmr_pool_valid(ptr, proc)) return NULL;
 
-    return pool;
+      return m;
+    }
+    return NULL;
   }
 
-  virtual gmr_t *first() { return pool; }
+  virtual gmr_t *first() { return win[0]; }
 
   virtual void for_each(gmr_visit_fn fn, void *ctx) {
-    if (pool != NULL) fn(pool, ctx);
+    for (int i = 0; i < nwin; i++) fn(win[i], ctx);
   }
 
 private:
-  gmr_t *pool;
+  gmr_t *win[2];
+  int    nwin;
 };
 
 /* ------------------------------------------------------------------------- */

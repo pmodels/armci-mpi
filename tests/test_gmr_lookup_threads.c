@@ -31,7 +31,7 @@
 static int    me, nproc;
 static void **stable[NSTABLE];
 static long   stable_size[NSTABLE][64];
-static gmr_t *stable_id[NSTABLE];
+static gmr_t *stable_id[NSTABLE][64];   /* per process: in pool mode a window's slices can be in different gmr_t */
 static long   thread_errors[NTHREADS];
 
 static long slice_size(int w, int r)
@@ -56,7 +56,7 @@ static void *worker(void *arg)
       const long size = stable_size[w][p];
       const long off  = (long) ((r >> 4) % (unsigned long) size);
       gmr_t *g = gmr_lookup((char *) stable[w][p] + off, p);
-      if (g != stable_id[w]) thread_errors[t]++;
+      if (g != stable_id[w][p]) thread_errors[t]++;
     } else {
       /* a private buffer is never in a window */
       gmr_t *g = gmr_lookup(priv + (r % 4096), p);
@@ -89,9 +89,9 @@ int main(int argc, char **argv)
     stable[w] = malloc(sizeof(void *) * (size_t) nproc);
     for (int r = 0; r < nproc; r++) stable_size[w][r] = slice_size(w, r);
     ARMCI_Malloc(stable[w], (armci_size_t) stable_size[w][me]);
-    stable_id[w] = gmr_lookup(stable[w][0], 0);
-    for (int p = 1; p < nproc; p++) {
-      if (gmr_lookup(stable[w][p], p) != stable_id[w]) { printf("id mismatch\n"); MPI_Abort(MPI_COMM_WORLD, 1); }
+    for (int p = 0; p < nproc; p++) {
+      stable_id[w][p] = gmr_lookup(stable[w][p], p);
+      if (stable_id[w][p] == NULL && stable_size[w][p] > 0) { printf("not found\n"); MPI_Abort(MPI_COMM_WORLD, 1); }
     }
   }
   ARMCI_Barrier();

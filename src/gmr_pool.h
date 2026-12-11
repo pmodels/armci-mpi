@@ -7,7 +7,7 @@
 
 #include "gmr.h"
 
-/* Pool mode: ARMCI_Malloc and ARMCI_Free are served from one window that
+/* Pool mode: ARMCI_Malloc and ARMCI_Free are served from one big window that
  * lives from ARMCI_Init to ARMCI_Finalize, instead of creating one window per
  * allocation.  The window is sized by ARMCI_Set_shm_limit / ARMCI_SHM_LIMIT
  * and sub-allocated by a small allocator (see gmr_pool.cc).
@@ -20,6 +20,8 @@
  *
  * This interface is plain C; it is implemented in C++ (gmr_pool.cc).
  */
+
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +37,14 @@ int  gmr_pool_finalize(void);
 
 /** True if ARMCI_Malloc / ARMCI_Free use the pool. */
 int  gmr_pool_active(void);
+
+/** The pool has a second, small window for tiny allocations (counters such as
+  * NXTVAL's), so that they do not queue behind long accumulates on the big
+  * window.  Allocations of at most gmr_pool_small_max() bytes go there;
+  * gmr_pool_small_size() is its size per process.  Both are 0 if disabled
+  * (ARMCI_POOL_SMALL_MAX=0) or if the pool is not active. */
+size_t gmr_pool_small_max(void);
+size_t gmr_pool_small_size(void);
 
 /** ARMCI_Malloc_group for the pool.  Collective on group. */
 int  gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group);

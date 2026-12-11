@@ -144,8 +144,14 @@ Boolean environment variables are enabled when set to a value beginning with
 
   `pool` creates a single window of `ARMCI_SHM_LIMIT` bytes per process in
   `ARMCI_Init`, keeps it until `ARMCI_Finalize`, and sub-allocates
-  `ARMCI_Malloc` from it, so the lookup is one range check and there is one
-  window to flush.  It is only enabled if a limit was set before
+  `ARMCI_Malloc` from it, so the lookup is a range check and there are few
+  windows to flush.  Tiny allocations (at most `ARMCI_POOL_SMALL_MAX` bytes,
+  default 256, which is where NXTVAL's counter lives) go to a second window of
+  `ARMCI_POOL_SMALL_SIZE` bytes per process (default 1 MiB, then they spill
+  into the big window), because Open MPI's osc/ucx serializes atomics and
+  accumulates per window and a counter in the big window waits behind
+  unrelated long accumulates (an SCF run was 2x slower).  `ARMCI_POOL_SMALL_MAX=0`
+  gives a single window.  It is only enabled if a limit was set before
   `ARMCI_Init`, either with `ARMCI_SHM_LIMIT` or with `ARMCI_Set_shm_limit`
   (the environment variable wins if both are set).  Without one, ARMCI-MPI
   warns and uses `index`.  Choosing a limit that MPI accepts and that is large

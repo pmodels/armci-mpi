@@ -10,12 +10,22 @@
   * of ARMCI_SHM_LIMIT bytes on every process, with the ordinary gmr_create(),
   * and ARMCI_Malloc / ARMCI_Free carve allocations out of it.  Consequences:
   *
-  *   - gmr_lookup() is a range check against that one window
+  *   - gmr_lookup() is a range check against two windows
   *     (see PoolRegistry in gmr_registry.cc);
-  *   - there is one window to flush and one epoch for the whole run;
+  *   - there are two windows to flush and one epoch each for the whole run;
   *   - ARMCI_Malloc is one MPI_Allgather of the {base, size} slices and
   *     ARMCI_Free is a flush and a barrier; neither creates or destroys an
   *     MPI window.
+  *
+  * Why two windows: Open MPI's osc/ucx takes a lock, per window and per target,
+  * around accumulates and fetch-and-op.  With every global array in one window
+  * the NXTVAL counter (a one-element array, hit by every process for every
+  * task) queues behind long accumulates into unrelated arrays; measured, that
+  * made a counter operation about 12x slower and an SCF run about 2x slower.
+  * So allocations of at most ARMCI_POOL_SMALL_MAX bytes (default 256) are
+  * served from a second window of ARMCI_POOL_SMALL_SIZE bytes per process
+  * (default 1 MiB), which only holds tiny arrays; if it fills up they go to
+  * the big window.  ARMCI_POOL_SMALL_MAX=0 gives a single window.
   *
   * Allocation is local: every process manages its own slab, so sizes and
   * offsets may differ between processes, exactly as ARMCI_Malloc allows.
@@ -71,14 +81,17 @@ class SlabPool {
 public:
   static const size_t kAlign = 64;
 
-  SlabPool(void *base, size_t size) : cap(0) {
+  SlabPool(void *base, size_t size) : cap(0), slab_lo(0), slab_hi(0) {
     uintptr_t lo = ((uintptr_t) base + (kAlign - 1)) & ~(uintptr_t) (kAlign - 1);
     uintptr_t hi = (uintptr_t) base + size;
     if (hi > lo) {
       const size_t len = (size_t) (hi - lo) & ~(size_t) (kAlign - 1);
-      if (len > 0) { insert_free(lo, len); cap = len; }
+      if (len > 0) { insert_free(lo, len); cap = len; slab_lo = lo; slab_hi = lo + len; }
     }
   }
+
+  /** Is p inside the slab (not necessarily a live allocation)? */
+  bool owns(const void *p) const { return (uintptr_t) p >= slab_lo && (uintptr_t) p < slab_hi; }
 
   /** NULL if n == 0 or if no free block is large enough. */
   void *allocate(size_t n) {
@@ -138,6 +151,7 @@ private:
   SizeMap by_size;     /* the same free blocks, by size, for best fit */
   AddrMap used;        /* live allocations */
   size_t  cap;
+  uintptr_t slab_lo, slab_hi;
 
   void insert_free(uintptr_t start, size_t len) {
     by_addr[start] = len;
@@ -185,23 +199,23 @@ private:
 
 /* ------------------------------------------------------------------------- */
 
-class Pool {
+/** One window and the slab that is carved out of it. */
+class Arena {
 public:
-  Pool(gmr_t *m, void *base, size_t size) : mreg(m), slab(base, size) {
+  Arena(gmr_t *m, void *base, size_t size) : mreg(m), slab(base, size) {
 #ifdef HAVE_PTHREADS
     pthread_mutex_init(&mtx, NULL);
 #endif
   }
 
-  ~Pool() {
+  ~Arena() {
 #ifdef HAVE_PTHREADS
     pthread_mutex_destroy(&mtx);
 #endif
   }
 
-  gmr_t    *mreg;      /* the one window, a gmr_t over ARMCI_GROUP_WORLD */
+  gmr_t    *mreg;      /* a gmr_t over ARMCI_GROUP_WORLD */
   SlabPool  slab;
-  LiveTable live;      /* used only with ARMCI_CHECK_POINTERS            */
 
   /* Locks are taken only when threads can really call in concurrently. */
   void lock() {
@@ -219,6 +233,25 @@ private:
 #ifdef HAVE_PTHREADS
   pthread_mutex_t mtx;
 #endif
+};
+
+/** The pool: a big arena for everything, and a small one for tiny allocations
+  * (see the comment at the top of the file for why). */
+class Pool {
+public:
+  Pool() : big(NULL), small(NULL), small_max(0), small_size(0) {}
+
+  Arena    *big;
+  Arena    *small;       /* NULL if disabled */
+  size_t    small_max;   /* allocations of at most this many bytes go to small */
+  size_t    small_size;  /* bytes of the small window per process */
+  LiveTable live;        /* used only with ARMCI_CHECK_POINTERS; guarded by big->lock() */
+
+  Arena *owner(const void *p) {
+    if (big->slab.owns(p)) return big;
+    if (small != NULL && small->slab.owns(p)) return small;
+    return NULL;
+  }
 };
 
 Pool *pool = NULL;
@@ -239,6 +272,32 @@ static std::vector<int> world_ranks(ARMCI_Group *group)
   return w;
 }
 
+static Arena *make_arena(size_t bytes)
+{
+  void **ptrs = (void **) malloc(sizeof(void *) * (size_t) ARMCI_GROUP_WORLD.size);
+  if (ptrs == NULL) ARMCII_Error("gmr pool: out of memory\n");
+
+  /* gmr_create registers the window, so gmr_lookup() finds it. */
+  gmr_t *m = gmr_create((gmr_size_t) bytes, ptrs, &ARMCI_GROUP_WORLD);
+  ARMCII_Assert(m != NULL);
+  free(ptrs);
+
+  const gmr_slice_t mine = m->slices[ARMCI_GROUP_WORLD.rank];
+  void *mem = malloc(sizeof(Arena));
+  if (mem == NULL) ARMCII_Error("gmr pool: out of memory\n");
+  return new (mem) Arena(m, mine.base, (size_t) mine.size);
+}
+
+static int destroy_arena(Arena *a)
+{
+  const int leaked = (int) a->slab.live();
+  gmr_t *m = a->mreg;
+  a->~Arena();
+  free(a);
+  gmr_destroy(m, &m->group);
+  return leaked;
+}
+
 } /* namespace */
 
 /* ------------------------------------------------------------------------- */
@@ -254,32 +313,31 @@ void gmr_pool_init(void)
   const size_t limit = ARMCII_GLOBAL_STATE.memory_limit;
   ARMCII_Assert(limit > 0);
 
-  void **ptrs = (void **) malloc(sizeof(void *) * (size_t) ARMCI_GROUP_WORLD.size);
-  if (ptrs == NULL) ARMCII_Error("gmr pool: out of memory\n");
-
-  /* The pool window.  gmr_create registers it, so gmr_lookup() finds it. */
-  gmr_t *m = gmr_create((gmr_size_t) limit, ptrs, &ARMCI_GROUP_WORLD);
-  ARMCII_Assert(m != NULL);
-  free(ptrs);
-
-  const gmr_slice_t mine = m->slices[ARMCI_GROUP_WORLD.rank];
   void *mem = malloc(sizeof(Pool));
   if (mem == NULL) ARMCII_Error("gmr pool: out of memory\n");
-  pool = new (mem) Pool(m, mine.base, (size_t) mine.size);
+  pool = new (mem) Pool();
+
+  pool->big = make_arena(limit);
+
+  pool->small_max  = (size_t) ARMCII_Getenv_long("ARMCI_POOL_SMALL_MAX",  256);
+  pool->small_size = (size_t) ARMCII_Getenv_long("ARMCI_POOL_SMALL_SIZE", 1024*1024);
+  if (pool->small_max > 0 && pool->small_size > 0)
+    pool->small = make_arena(pool->small_size);
+  else
+    pool->small_max = pool->small_size = 0;
 }
 
 int gmr_pool_finalize(void)
 {
   if (pool == NULL) return 0;
 
-  const int leaked = (int) pool->slab.live();
-  gmr_t *m = pool->mreg;
+  int leaked = 0;
+  if (pool->small != NULL) leaked += destroy_arena(pool->small);   /* reverse order of creation */
+  leaked += destroy_arena(pool->big);
 
   pool->~Pool();
   free(pool);
   pool = NULL;
-
-  gmr_destroy(m, &m->group);
   return leaked;
 }
 
@@ -288,14 +346,30 @@ int gmr_pool_active(void)
   return pool != NULL;
 }
 
+size_t gmr_pool_small_max(void)  { return pool != NULL ? pool->small_max  : 0; }
+size_t gmr_pool_small_size(void) { return pool != NULL ? pool->small_size : 0; }
+
 int gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group)
 {
   ARMCII_Assert(pool != NULL);
 
-  pool->lock();
-  void *p = pool->slab.allocate((size_t) size);
-  const size_t largest = pool->slab.largest_free();
-  pool->unlock();
+  /* The choice of arena is local: a process's slice only has to lie inside
+   * one of the pool's windows, and lookups search the windows by address. */
+  void *p = NULL;
+  if (size > 0 && pool->small != NULL && (size_t) size <= pool->small_max) {
+    pool->small->lock();
+    p = pool->small->slab.allocate((size_t) size);
+    pool->small->unlock();
+    /* If the small window is full the allocation goes to the big one. */
+  }
+
+  size_t largest = 0;
+  if (p == NULL) {
+    pool->big->lock();
+    p = pool->big->slab.allocate((size_t) size);
+    largest = pool->big->slab.largest_free();
+    pool->big->unlock();
+  }
 
   if (p == NULL && size > 0) {
     ARMCII_Error("gmr_pool_malloc: the shared memory pool is exhausted: %lu bytes requested, "
@@ -321,12 +395,12 @@ int gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group)
 
   if (ARMCII_GLOBAL_STATE.check_pointers) {
     const std::vector<int> w = world_ranks(group);
-    pool->lock();
+    pool->big->lock();
     for (int i = 0; i < group->size; i++) {
       if (all[(size_t) i].size > 0)
         pool->live.add(w[(size_t) i], (uintptr_t) all[(size_t) i].base, (size_t) all[(size_t) i].size);
     }
-    pool->unlock();
+    pool->big->unlock();
   }
 
   return 0;
@@ -337,14 +411,20 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
   ARMCII_Assert(pool != NULL);
 
   /* Nothing may still be in flight to the memory when it is reused, on this
-   * process or on any other in the group. */
-  gmr_flushall(pool->mreg, 0 /* not local only */);
+   * process or on any other in the group.  A process does not know in which
+   * window the others' pieces live, so flush both. */
+  gmr_flushall(pool->big->mreg, 0 /* not local only */);
+  if (pool->small != NULL) gmr_flushall(pool->small->mreg, 0);
   MPI_Barrier(group->comm);
 
   if (ptr != NULL) {
-    pool->lock();
-    const bool ok = pool->slab.deallocate(ptr);
-    pool->unlock();
+    Arena *a = pool->owner(ptr);
+    bool ok = false;
+    if (a != NULL) {
+      a->lock();
+      ok = a->slab.deallocate(ptr);
+      a->unlock();
+    }
     if (!ok) ARMCII_Error("gmr_pool_free: invalid shared pointer %p (not a live allocation, or freed twice)\n", ptr);
   }
 
@@ -354,11 +434,11 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
     MPI_Allgather(&ptr, sizeof(void *), MPI_BYTE,
                   &all[0], sizeof(void *), MPI_BYTE, group->comm);
     const std::vector<int> w = world_ranks(group);
-    pool->lock();
+    pool->big->lock();
     for (int i = 0; i < group->size; i++) {
       if (all[(size_t) i] != NULL) pool->live.remove(w[(size_t) i], (uintptr_t) all[(size_t) i]);
     }
-    pool->unlock();
+    pool->big->unlock();
   }
 
   return 0;
@@ -367,9 +447,9 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
 int gmr_pool_valid(void *ptr, int proc)
 {
   if (pool == NULL || !ARMCII_GLOBAL_STATE.check_pointers) return 1;
-  pool->lock();
+  pool->big->lock();
   const bool ok = pool->live.contains(proc, (uintptr_t) ptr);
-  pool->unlock();
+  pool->big->unlock();
   return ok;
 }
 

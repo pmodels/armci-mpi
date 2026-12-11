@@ -36,14 +36,15 @@ typedef struct {
   void **bases;   /* per process (world rank) base address, NULL if empty */
   long  *sizes;   /* per process slice size                               */
   int    live;
-  gmr_t *id;      /* gmr_t that gmr_lookup returns for this window        */
+  gmr_t **ids;    /* per process: the gmr_t that gmr_lookup returns for the slice (in pool mode
+                   * a window's slices can be in different gmr_t: the big and the small window) */
 } win_t;
 
 static int  me, nproc;
 static win_t wins[MAX_WINDOWS];
 static int  nwins = 0;
 static long checks = 0, errors = 0;
-static int  single_window = 0;   /* pool mode: every allocation is in the one window */
+static int  single_window = 0;   /* pool mode: allocations are in the big or the small window */
 
 /* identical on every process so that collective calls match */
 static unsigned rng_state = 12345u;
@@ -92,43 +93,51 @@ static void check_point(uintptr_t addr, int p, const char *what)
       printf("[%d] %s: addr %p proc %d: expected no window, got %p\n", me, what, (void *) addr, p, (void *) got);
       errors++;
     }
-  } else if (got != wins[expect].id) {
+  } else if (got != wins[expect].ids[p]) {
     printf("[%d] %s: addr %p proc %d: expected window %d (%p), got %p\n",
-           me, what, (void *) addr, p, expect, (void *) wins[expect].id, (void *) got);
+           me, what, (void *) addr, p, expect, (void *) wins[expect].ids[p], (void *) got);
     errors++;
   }
 }
 
 /* Learn which gmr_t each live window maps to, and check the ids are distinct
- * (or, in pool mode, all the same). */
+ * (or, in pool mode, no more than two in all: the big and the small window). */
 static void refresh_ids(void)
 {
+  gmr_t *distinct[4]; int ndistinct = 0;   /* pool mode: at most two (big and small window) */
+  gmr_t *first[MAX_WINDOWS];               /* the gmr_t of the first non-empty slice of each window */
+
   for (int w = 0; w < nwins; w++) {
+    first[w] = NULL;
     if (!wins[w].live) continue;
-    wins[w].id = NULL;
     for (int p = 0; p < nproc; p++) {
+      wins[w].ids[p] = NULL;
       if (wins[w].sizes[p] <= 0) continue;
       gmr_t *g = gmr_lookup(wins[w].bases[p], p);
       if (g == NULL) {
         printf("[%d] window %d proc %d: base %p not found\n", me, w, p, wins[w].bases[p]);
         errors++;
-      } else if (wins[w].id == NULL) {
-        wins[w].id = g;
-      } else if (wins[w].id != g) {
-        printf("[%d] window %d: procs disagree on gmr_t (%p vs %p)\n", me, w, (void *) wins[w].id, (void *) g);
+        continue;
+      }
+      wins[w].ids[p] = g;
+      if (first[w] == NULL) first[w] = g;
+      else if (first[w] != g && !single_window) {
+        printf("[%d] window %d: procs disagree on gmr_t (%p vs %p)\n", me, w, (void *) first[w], (void *) g);
         errors++;
       }
-    }
-    for (int v = 0; v < w; v++) {
-      if (!wins[v].live || wins[v].id == NULL || wins[w].id == NULL) continue;
       if (single_window) {
-        if (wins[v].id != wins[w].id) {
-          printf("[%d] windows %d and %d are in different gmr_t in pool mode\n", me, v, w);
+        int k = 0;
+        while (k < ndistinct && distinct[k] != g) k++;
+        if (k == ndistinct && ndistinct < 4) distinct[ndistinct++] = g;
+        if (ndistinct > 2) { printf("[%d] pool mode has more than two gmr_t\n", me); errors++; ndistinct = 2; }
+      }
+    }
+    if (!single_window) {
+      for (int v = 0; v < w; v++) {
+        if (first[v] != NULL && first[w] != NULL && first[v] == first[w]) {
+          printf("[%d] windows %d and %d share a gmr_t\n", me, v, w);
           errors++;
         }
-      } else if (wins[v].id == wins[w].id) {
-        printf("[%d] windows %d and %d share a gmr_t\n", me, v, w);
-        errors++;
       }
     }
   }
@@ -191,7 +200,7 @@ static void do_alloc(int w)
   for (int r = 0; r < nproc; r++) wins[w].sizes[r] = slice_size(w, r);
   ARMCI_Malloc(wins[w].bases, (armci_size_t) wins[w].sizes[me]);
   wins[w].live = 1;
-  wins[w].id   = NULL;
+  wins[w].ids  = calloc((size_t) nproc, sizeof(gmr_t *));
   /* a zero-sized slice reports a NULL base; make sure ARMCI agrees */
   for (int r = 0; r < nproc; r++) {
     if (wins[w].sizes[r] == 0 && wins[w].bases[r] != NULL) {

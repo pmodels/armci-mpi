@@ -7,7 +7,9 @@
   *
   * The limit is given with ARMCI_Set_shm_limit before ARMCI_Init, which is
   * the supported way to enable the pool.  The test checks that
-  *   - the pool is active and everything lives in one window;
+  *   - the pool is active, big allocations live in one window and tiny ones
+  *     (what NXTVAL's counter is) in a second one, and when the small window
+  *     is full they spill into the big one;
   *   - allocations are disjoint and RMA into them works, between all pairs;
   *   - zero-sized allocations on some processes work;
   *   - freeing coalesces: after freeing everything (in LIFO, in interleaved,
@@ -27,6 +29,7 @@
 #include <armci.h>
 #include <gmr.h>
 #include <gmr_registry.h>
+#include <gmr_pool.h>
 
 #define LIMIT   (4UL << 20)        /* 4 MiB per process */
 #define NBLOCKS 12
@@ -51,7 +54,7 @@ static void alloc_block(int b)
 
 static void check_block(int b, int check_ptrs)
 {
-  gmr_t *pool = NULL;
+  gmr_t *pool_big = NULL, *pool_small = NULL;
   for (int p = 0; p < nproc; p++) {
     const long sz = block_size(b, p);
     if (sz == 0) { CHECK(ptrs[b][p] == NULL, "block %d: zero-size slice on %d has a pointer", b, p); continue; }
@@ -63,8 +66,13 @@ static void check_block(int b, int check_ptrs)
     gmr_t *last  = gmr_lookup(base + sz - 1, p);
     gmr_t *mid   = gmr_lookup(base + sz / 2, p);
     CHECK(first != NULL && first == last && first == mid, "block %d on %d: lookup of the allocation failed", b, p);
-    if (pool == NULL) pool = first;
-    CHECK(first == pool, "block %d on %d: not in the one pool window", b, p);
+    {
+      /* tiny slices live in the small window, the rest in the big one */
+      const int is_small = (size_t) sz <= gmr_pool_small_max();
+      gmr_t **w = is_small ? &pool_small : &pool_big;
+      if (*w == NULL) *w = first;
+      CHECK(first == *w, "block %d on %d: not in the expected pool window", b, p);
+    }
 
     if (check_ptrs) {
       CHECK(gmr_lookup(base + sz, p) == NULL, "block %d on %d: one past the end is not rejected", b, p);
@@ -212,6 +220,45 @@ int main(int argc, char **argv)
     ARMCI_Free_group(gp[grp_me], &g_new);
     ARMCI_Group_free(&g_new);
     whole_slab("after subgroup free");
+  }
+
+  /* The small window: a counter (like NXTVAL's, on process 0 only) is in a
+   * different window than a big array, and when the small window fills up
+   * the tiny allocations spill into the big one. */
+  if (gmr_pool_small_max() > 0) {
+    void *ctr[1024], *arr[1024];
+    ARMCI_Malloc(ctr, me == 0 ? 8 : 0);
+    ARMCI_Malloc(arr, 4096);
+    gmr_t *gc = gmr_lookup(ctr[0], 0);
+    gmr_t *ga = gmr_lookup(arr[0], 0);
+    CHECK(gc != NULL && ga != NULL, "counter or array not found");
+    CHECK(gc != ga, "the counter is in the same window as a big array");
+
+    long *c = (long *) ctr[0];
+    if (me == 0) *c = 0;
+    ARMCI_Barrier();
+    long out, one = 1;
+    ARMCI_Rmw(ARMCI_FETCH_AND_ADD_LONG, &out, c, (int) one, 0);
+    ARMCI_Barrier();
+    if (me == 0) CHECK(*c == nproc, "counter is %ld, expected %d", *c, nproc);
+    ARMCI_Barrier();
+
+    const size_t n = gmr_pool_small_size() / gmr_pool_small_max() + 16;   /* more than the small window holds */
+    void **many = (void **) malloc(n * sizeof(void *));
+    int in_big = 0;
+    for (size_t i = 0; i < n; i++) {
+      void *tmp[1024];
+      ARMCI_Malloc(tmp, (armci_size_t) gmr_pool_small_max());
+      many[i] = tmp[me];
+      CHECK(gmr_lookup(tmp[me], me) != NULL, "tiny allocation %lu not found", (unsigned long) i);
+      if (gmr_lookup(tmp[me], me) == ga) in_big++;
+    }
+    CHECK(in_big > 0, "the small window never filled up: no spill into the big window");
+    for (size_t i = n; i-- > 0; ) ARMCI_Free(many[i]);
+    free(many);
+    ARMCI_Free(arr[me]);
+    ARMCI_Free(ctr[me]);
+    whole_slab("after small allocations");
   }
 
   long total_errors = 0;

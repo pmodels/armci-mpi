@@ -686,9 +686,15 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
         else
           printf("  GMR_LOOKUP             = %s\n", gmr_registry_name());
 
-        if (gmr_pool_active())
+        if (gmr_pool_active()) {
           printf("  GMR_POOL               = ACTIVE (one window of %zu bytes per process for the whole run)\n",
                  (size_t) ARMCII_GLOBAL_STATE.memory_limit);
+          if (gmr_pool_small_max() > 0)
+            printf("  GMR_POOL_SMALL         = ACTIVE (a second window of %zu bytes per process for allocations of at most %zu bytes)\n",
+                   gmr_pool_small_size(), gmr_pool_small_max());
+          else
+            printf("  GMR_POOL_SMALL         = INACTIVE (ARMCI_POOL_SMALL_MAX=0)\n");
+        }
         else if (why != NULL)
           printf("  GMR_POOL               = INACTIVE (%s)\n", why);
         else
