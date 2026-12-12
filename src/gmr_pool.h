@@ -56,6 +56,8 @@ int  gmr_pool_free(void *ptr, ARMCI_Group *group);
   * with ARMCI_CHECK_POINTERS=1, which makes the pool remember the live
   * allocations of every process; returns 1 if the pool does not do that. */
 int  gmr_pool_valid(void *ptr, int proc);
+/** ARMCI_ACC_TRACE: base of the allocation containing ptr (NULL if not in the pool). */
+void *gmr_pool_alloc_base(void *ptr, int proc);
 
 #ifdef __cplusplus
 }

@@ -11,6 +11,7 @@
 #include <gmr_pool.h>
 
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -693,6 +694,69 @@ int gmr_accumulate(gmr_t *mreg, void *src, void *dst, int count, MPI_Datatype ty
 }
 
 
+
+/* ------------------------------------------------------------------------- *
+ * ARMCI_ACC_TRACE: record every accumulate (when it was issued, how long the
+ * MPI call took, the target, the window and the allocation it landed in), so
+ * that the concurrency between accumulates to different allocations can be
+ * analysed offline.  An allocation is identified by (target, slice base); a
+ * window by (target, base of the window's slice).  In index mode these are the
+ * same; in pool mode many allocations share one window.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+  double   t0, t1;       /* CLOCK_MONOTONIC seconds around the MPI call */
+  uint64_t win;          /* base of the target's window slice */
+  uint64_t alloc;        /* base of the target's allocation */
+  uint32_t bytes;
+  int16_t  target;       /* absolute rank */
+  int16_t  kind;         /* 0 accumulate, 1 get-accumulate */
+} acc_event_t;
+
+static acc_event_t *acc_events = NULL;
+static size_t acc_nevents = 0, acc_cap = 0;
+
+static double acc_now(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+}
+
+static void acc_record(int kind, gmr_t *mreg, void *dst, int proc, size_t bytes, double t0, double t1)
+{
+  acc_event_t *e;
+  void *ab;
+  if (acc_nevents == acc_cap) {
+    acc_cap = acc_cap ? 2*acc_cap : (1u<<16);
+    acc_events = (acc_event_t *) realloc(acc_events, acc_cap*sizeof(acc_event_t));
+    ARMCII_Assert_msg(acc_events != NULL, "out of memory for ARMCI_ACC_TRACE");
+  }
+  e = &acc_events[acc_nevents++];
+  e->t0 = t0; e->t1 = t1;
+  e->win = (uint64_t) (uintptr_t) mreg->slices[proc].base;
+  ab = gmr_pool_alloc_base(dst, proc);
+  e->alloc = ab != NULL ? (uint64_t) (uintptr_t) ab : e->win;
+  e->bytes = (uint32_t) bytes;
+  e->target = (int16_t) proc;
+  e->kind = (int16_t) kind;
+}
+
+/** Write this process's trace to <ARMCI_ACC_TRACE_PREFIX or acc_trace>.<rank>. */
+void gmr_acc_trace_report(void)
+{
+  char name[512];
+  const char *prefix = getenv("ARMCI_ACC_TRACE_PREFIX");
+  FILE *f;
+  snprintf(name, sizeof(name), "%s.%d", prefix != NULL ? prefix : "acc_trace", ARMCI_GROUP_WORLD.rank);
+  f = fopen(name, "wb");
+  if (f == NULL) { perror(name); return; }
+  fwrite(acc_events, sizeof(acc_event_t), acc_nevents, f);
+  fclose(f);
+  free(acc_events);
+  acc_events = NULL; acc_nevents = acc_cap = 0;
+}
+
 /** One-sided accumulate operation with typed arguments.  Source buffer must be private.
   *
   * @param[in] mreg      Memory region
@@ -737,10 +801,15 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
     MPI_Request req = MPI_REQUEST_NULL;
 
     gmr_request_rma_begin();
- 
+
+    {
+    const double t0 = ARMCII_GLOBAL_STATE.acc_trace ? acc_now() : 0.0;
     MPI_Raccumulate(src, src_count, src_type, grp_proc,
                     (MPI_Aint) disp, dst_count, dst_type,
                     MPI_SUM, mreg->window, &req);
+    if (ARMCII_GLOBAL_STATE.acc_trace)
+      acc_record(0, mreg, dst, proc, (size_t) dst_count*extent, t0, acc_now());
+    }
 
     gmr_request_rma_end();
  
@@ -752,7 +821,12 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
 
 #endif
 
+  {
+  const double t0 = ARMCII_GLOBAL_STATE.acc_trace ? acc_now() : 0.0;
   MPI_Accumulate(src, src_count, src_type, grp_proc, (MPI_Aint) disp, dst_count, dst_type, MPI_SUM, mreg->window);
+  if (ARMCII_GLOBAL_STATE.acc_trace)
+    acc_record(0, mreg, dst, proc, (size_t) dst_count*extent, t0, acc_now());
+  }
 
 #ifndef USE_RMA_REQUESTS
 

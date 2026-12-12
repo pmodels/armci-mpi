@@ -183,6 +183,16 @@ public:
     if ((size_t) proc < per_proc.size()) per_proc[(size_t) proc].erase(base);
   }
 
+  /** Base of the live allocation containing p, or 0. */
+  uintptr_t base_of(int proc, uintptr_t p) const {
+    if (proc < 0 || (size_t) proc >= per_proc.size()) return 0;
+    const AddrMap &m = per_proc[(size_t) proc];
+    AddrMap::const_iterator it = m.upper_bound(p);
+    if (it == m.begin()) return 0;
+    --it;
+    return p - it->first < it->second ? it->first : 0;
+  }
+
   bool contains(int proc, uintptr_t p) const {
     if (proc < 0 || (size_t) proc >= per_proc.size()) return false;
     const AddrMap &m = per_proc[(size_t) proc];
@@ -393,7 +403,7 @@ int gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group)
 
   for (int i = 0; i < group->size; i++) base_ptrs[i] = all[(size_t) i].base;
 
-  if (ARMCII_GLOBAL_STATE.check_pointers) {
+  if (ARMCII_GLOBAL_STATE.check_pointers || ARMCII_GLOBAL_STATE.acc_trace) {
     const std::vector<int> w = world_ranks(group);
     pool->big->lock();
     for (int i = 0; i < group->size; i++) {
@@ -428,7 +438,7 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
     if (!ok) ARMCII_Error("gmr_pool_free: invalid shared pointer %p (not a live allocation, or freed twice)\n", ptr);
   }
 
-  if (ARMCII_GLOBAL_STATE.check_pointers) {
+  if (ARMCII_GLOBAL_STATE.check_pointers || ARMCII_GLOBAL_STATE.acc_trace) {
     /* Learn which allocations this free retires on the other processes. */
     std::vector<void *> all((size_t) group->size);
     MPI_Allgather(&ptr, sizeof(void *), MPI_BYTE,
@@ -442,6 +452,15 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
   }
 
   return 0;
+}
+
+void *gmr_pool_alloc_base(void *ptr, int proc)
+{
+  if (pool == NULL || !ARMCII_GLOBAL_STATE.acc_trace) return NULL;
+  pool->big->lock();
+  const uintptr_t b = pool->live.base_of(proc, (uintptr_t) ptr);
+  pool->big->unlock();
+  return (void *) b;
 }
 
 int gmr_pool_valid(void *ptr, int proc)

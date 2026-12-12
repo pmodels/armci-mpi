@@ -44,6 +44,7 @@ gmr_t *gmr_lookup(void *ptr, int proc);
 void   gmr_flush_all_windows(int local_only);
 void   gmr_flush_proc_all_windows(int proc, int local_only);
 void   gmr_sync_all_windows(void);
+void   gmr_acc_trace_report(void);
 
 // blocking
 int gmr_fetch_and_op(gmr_t *mreg, void *src, void *out, void *dst, MPI_Datatype type, MPI_Op op, int proc);

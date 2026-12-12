@@ -278,6 +278,7 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 
   ARMCII_GLOBAL_STATE.check_overlap = ARMCII_Getenv_bool("ARMCI_CHECK_OVERLAP", 0);
   ARMCII_GLOBAL_STATE.check_pointers = ARMCII_Getenv_bool("ARMCI_CHECK_POINTERS", 0);
+  ARMCII_GLOBAL_STATE.acc_trace      = ARMCII_Getenv_bool("ARMCI_ACC_TRACE", 0);
   ARMCII_GLOBAL_STATE.rmw_trace      = ARMCII_Getenv_bool("ARMCI_RMW_TRACE", 0);
   ARMCII_GLOBAL_STATE.debug_alloc = ARMCII_Getenv_bool("ARMCI_DEBUG_ALLOC", 0);
   {
@@ -895,6 +896,7 @@ int PARMCI_Finalize(void) {
 #endif /* ENABLE_PROGRESS */
 
   if (ARMCII_GLOBAL_STATE.rmw_trace) ARMCII_Rmw_trace_report();
+  if (ARMCII_GLOBAL_STATE.acc_trace) gmr_acc_trace_report();
 
   nfreed = gmr_destroy_all();
 
