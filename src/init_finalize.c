@@ -278,6 +278,7 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 
   ARMCII_GLOBAL_STATE.check_overlap = ARMCII_Getenv_bool("ARMCI_CHECK_OVERLAP", 0);
   ARMCII_GLOBAL_STATE.check_pointers = ARMCII_Getenv_bool("ARMCI_CHECK_POINTERS", 0);
+  ARMCII_GLOBAL_STATE.intrinsic_max_bytes = 8*ARMCII_Getenv_long("ARMCI_INTRINSIC_MAX_ELEMS", 20);
   ARMCII_GLOBAL_STATE.acc_trace      = ARMCII_Getenv_bool("ARMCI_ACC_TRACE", 0);
   ARMCII_GLOBAL_STATE.rmw_trace      = ARMCII_Getenv_bool("ARMCI_RMW_TRACE", 0);
   ARMCII_GLOBAL_STATE.debug_alloc = ARMCII_Getenv_bool("ARMCI_DEBUG_ALLOC", 0);
@@ -703,6 +704,11 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
           printf("  GMR_POOL               = INACTIVE (one window per allocation; select it with ARMCI_GMR_LOOKUP=pool and a shm limit)\n");
       }
       printf("  CHECK_OVERLAP          = %s\n", ARMCII_GLOBAL_STATE.check_overlap          ? "TRUE" : "FALSE");
+      if (ARMCII_GLOBAL_STATE.intrinsic_max_bytes > 0)
+        printf("  INTRINSIC_MAX_ELEMS    = %ld (windows below %ld bytes, and the pool's small window, get acc_single_intrinsic=true)\n",
+               ARMCII_GLOBAL_STATE.intrinsic_max_bytes/8, ARMCII_GLOBAL_STATE.intrinsic_max_bytes);
+      else
+        printf("  INTRINSIC_MAX_ELEMS    = 0 (acc_single_intrinsic only on the pool's small window)\n");
       printf("  CHECK_POINTERS         = %s\n", ARMCII_GLOBAL_STATE.check_pointers         ? "TRUE" : "FALSE");
       printf("\n");
       fflush(NULL);

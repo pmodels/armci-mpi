@@ -38,6 +38,7 @@ typedef struct gmr_s {
 } gmr_t;
 
 gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group);
+gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group, int single_intrinsic);
 void   gmr_destroy(gmr_t *mreg, ARMCI_Group *group);
 int    gmr_destroy_all(void);
 gmr_t *gmr_lookup(void *ptr, int proc);

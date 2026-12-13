@@ -81,6 +81,12 @@ static void gmr_request_rma_end(void)
   * @return                Pointer to the memory region object.
   */
 gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
+  return gmr_create_hint(local_size, base_ptrs, group, 0);
+}
+
+/** Like gmr_create.  single_intrinsic forces the "acc_single_intrinsic" window info key (see below)
+  * even if the window is larger than ARMCI_INTRINSIC_MAX_ELEMS elements. */
+gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group, int single_intrinsic) {
   int           i;
   int           alloc_me, alloc_nproc;
   int           world_me, world_nproc;
@@ -108,6 +114,10 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
       return NULL;
     }
   }
+
+  /* a window with the same size on all processes is "tiny" if it is below the threshold */
+  const int tiny = ARMCII_GLOBAL_STATE.intrinsic_max_bytes > 0 &&
+                   max_local_size < (gmr_size_t) ARMCII_GLOBAL_STATE.intrinsic_max_bytes;
 
   MPI_Comm_rank(ARMCI_GROUP_WORLD.comm, &world_me);
   MPI_Comm_size(ARMCI_GROUP_WORLD.comm, &world_nproc);
@@ -191,6 +201,16 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
 
   if (strlen(ARMCII_GLOBAL_STATE.rma_ordering) > 0) {
       MPI_Info_set(win_info, "accumulate_ordering", ARMCII_GLOBAL_STATE.rma_ordering);
+  }
+
+  /* Open MPI osc/ucx: a window that is used with a single predefined datatype (a counter that only
+     sees MPI_Fetch_and_op on MPI_LONG, e.g. NXTVAL) can use native UCX atomics instead of taking
+     osc/ucx's per-window, per-target accumulate lock.  That lock is held by whichever process has the
+     counter's fetch-and-add in flight and needs the target's MPI progress, which a compute-bound
+     rank 0 does not make.  Applied to tiny windows (ARMCI_INTRINSIC_MAX_ELEMS) and to the pool's
+     small window.  Other MPI implementations ignore the key. */
+  if (tiny || single_intrinsic) {
+      MPI_Info_set(win_info, "acc_single_intrinsic", "true");
   }
 
   /* give hint to CASPER to avoid extra work for lock permission */

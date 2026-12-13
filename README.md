@@ -190,6 +190,19 @@ Boolean environment variables are enabled when set to a value beginning with
 
 ## Performance Options
 
+`ARMCI_INTRINSIC_MAX_ELEMS` (integer, default 20)
+
+  Windows smaller than this many 8-byte elements get the window info key
+  `acc_single_intrinsic=true` (0 disables this; the pool's small window always
+  gets it).  The key tells Open MPI's osc/ucx that the window is used with a
+  single predefined datatype, so `MPI_Fetch_and_op` becomes a native UCX atomic
+  instead of taking osc/ucx's per-window accumulate lock.  This is meant for
+  NXTVAL's counter, which is a 16-byte allocation: with the lock, 15 ranks
+  spinning on it starve behind a compute-bound rank 0 (NWChem siosi6: 1024 s
+  index and 2286 s pool, versus about 409 s without the lock).  Do not put
+  accumulates of mixed datatypes into such small allocations with the key set
+  if your MPI treats it as a promise; other MPI libraries ignore the key.
+
 `ARMCI_CACHE_RANK_TRANSLATION` (boolean)
 
   Create a table to more quickly translate between absolute and group ranks.

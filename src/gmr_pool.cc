@@ -282,13 +282,13 @@ static std::vector<int> world_ranks(ARMCI_Group *group)
   return w;
 }
 
-static Arena *make_arena(size_t bytes)
+static Arena *make_arena(size_t bytes, int single_intrinsic)
 {
   void **ptrs = (void **) malloc(sizeof(void *) * (size_t) ARMCI_GROUP_WORLD.size);
   if (ptrs == NULL) ARMCII_Error("gmr pool: out of memory\n");
 
   /* gmr_create registers the window, so gmr_lookup() finds it. */
-  gmr_t *m = gmr_create((gmr_size_t) bytes, ptrs, &ARMCI_GROUP_WORLD);
+  gmr_t *m = gmr_create_hint((gmr_size_t) bytes, ptrs, &ARMCI_GROUP_WORLD, single_intrinsic);
   ARMCII_Assert(m != NULL);
   free(ptrs);
 
@@ -327,12 +327,12 @@ void gmr_pool_init(void)
   if (mem == NULL) ARMCII_Error("gmr pool: out of memory\n");
   pool = new (mem) Pool();
 
-  pool->big = make_arena(limit);
+  pool->big = make_arena(limit, 0);
 
   pool->small_max  = (size_t) ARMCII_Getenv_long("ARMCI_POOL_SMALL_MAX",  256);
   pool->small_size = (size_t) ARMCII_Getenv_long("ARMCI_POOL_SMALL_SIZE", 1024*1024);
   if (pool->small_max > 0 && pool->small_size > 0)
-    pool->small = make_arena(pool->small_size);
+    pool->small = make_arena(pool->small_size, 1);
   else
     pool->small_max = pool->small_size = 0;
 }
