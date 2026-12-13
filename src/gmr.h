@@ -34,6 +34,7 @@ typedef struct gmr_s {
   struct gmr_s           *next;
   gmr_slice_t            *slices;         /* Array of GMR slices for this allocation                        */
   int                     nslices;
+  bool                    single_intrinsic; /* window created with acc_single_intrinsic=true: only MPI_Fetch_and_op may be used */
   bool                    unified;        /* separate/unified attribute of the window                       */
 } gmr_t;
 

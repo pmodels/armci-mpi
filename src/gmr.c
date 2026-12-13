@@ -140,6 +140,7 @@ gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *gro
   mreg->prev           = NULL;
   mreg->next           = NULL;
   mreg->unified        = false;
+  mreg->single_intrinsic = tiny || single_intrinsic;
 
   /* Allocate my slice of the GMR */
   alloc_slices[alloc_me].size = local_size;
@@ -989,7 +990,8 @@ int gmr_fetch_and_op(gmr_t *mreg, void *src, void *out, void *dst,
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp <= mreg->slices[proc].size, "Transfer is out of range");
 
-  if (ARMCII_GLOBAL_STATE.use_request_atomics) {
+  /* osc/ucx aborts on MPI_Rget_accumulate in a window created with acc_single_intrinsic */
+  if (ARMCII_GLOBAL_STATE.use_request_atomics && !mreg->single_intrinsic) {
 
     MPI_Request req;
     MPI_Rget_accumulate(src, 1, type, out, 1, type, grp_proc, (MPI_Aint) disp, 1, type, op, mreg->window, &req);
