@@ -126,6 +126,9 @@ asynchronous progress in ARMCI-MPI.  See the Casper website for details.
 
 # Environment Variables:
 
+Performance background for the options below (the pool, `ARMCI_INTRINSIC_MAX_ELEMS`,
+and the tracing options) is in `PERFORMANCE.md`.
+
 Boolean environment variables are enabled when set to a value beginning with
 't', 'T', 'y', 'Y', or '1'; any other value is interpreted as false.
 
@@ -134,6 +137,17 @@ Boolean environment variables are enabled when set to a value beginning with
 `ARMCI_VERBOSE` (boolean)
 
   Enable extra status output from ARMCI-MPI.
+
+`ARMCI_RMW_TRACE` (boolean)
+
+  At finalize, every rank prints the `ARMCI_Rmw` operations it issued, by
+  target, address, window and count.  See `PERFORMANCE.md`.
+
+`ARMCI_ACC_TRACE` (boolean) and `ARMCI_ACC_TRACE_PREFIX` (string, default `acc_trace`)
+
+  Record every accumulate (time, target, bytes, window, allocation) and write
+  it to `<prefix>.<rank>` at finalize.  Analyse with `profiler/acc_analyze.py`.
+  Slows the run down; see `PERFORMANCE.md`.
 
 `ARMCI_GMR_LOOKUP` (string: index, list, stl, pool)
 
