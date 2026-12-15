@@ -96,7 +96,11 @@ public:
   /** NULL if n == 0 or if no free block is large enough. */
   void *allocate(size_t n) {
     if (n == 0 || n > cap) return NULL;
-    n = (n + (kAlign - 1)) & ~(size_t) (kAlign - 1);
+    /* Round up to the alignment, and always leave at least one byte of padding
+     * after the allocation (hence n + 1): the first byte past the end is then
+     * never the start of the next allocation, so ARMCI_CHECK_POINTERS can reject
+     * it.  It costs at most kAlign bytes per allocation. */
+    n = (n + 1 + (kAlign - 1)) & ~(size_t) (kAlign - 1);
 
     SizeMap::iterator it = by_size.lower_bound(n);      /* smallest block >= n */
     if (it == by_size.end()) return NULL;

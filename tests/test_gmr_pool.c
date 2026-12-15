@@ -77,9 +77,8 @@ static void check_block(int b, int check_ptrs)
       CHECK(first == *w, "block %d on %d: not in the expected pool window", b, p);
     }
 
-    /* The pool aligns to 64 bytes: if the size is a multiple of that, the next
-     * allocation can start exactly one past the end, and that is a valid address. */
-    if (check_ptrs && sz % 64 != 0) {
+    /* The pool pads every allocation, so this holds even if the size is a multiple of the alignment. */
+    if (check_ptrs) {
       CHECK(gmr_lookup(base + sz, p) == NULL, "block %d on %d: one past the end is not rejected", b, p);
     }
   }
@@ -201,7 +200,7 @@ static void mixed_case(int pat, int fill_par, gmr_t *gs, gmr_t *gb, int check_pt
     CHECK(first == (expect_small(sz[p], p, fill_par) ? gs : gb),
           "pattern %d fill %d: slice of %d (%ld bytes) is in the %s window, expected the %s one",
           pat, fill_par, p, sz[p], first == gs ? "small" : "big", expect_small(sz[p], p, fill_par) ? "small" : "big");
-    if (check_ptrs && sz[p] % 64 != 0) CHECK(gmr_lookup(base + sz[p], p) == NULL, "pattern %d fill %d: one past the end of %d is not rejected", pat, fill_par, p);
+    if (check_ptrs) CHECK(gmr_lookup(base + sz[p], p) == NULL, "pattern %d fill %d: one past the end of %d is not rejected", pat, fill_par, p);
   }
 
   /* put and get between every pair: in round k, p writes to p+k */
@@ -303,17 +302,31 @@ static void mixed_sizes(int check_ptrs)
     size_t nfill = 0;
     void **fill = NULL;
     if (fill_par >= 0) {
-      nfill = gmr_pool_small_size() / smax + 16;
-      fill = (void **) malloc(nfill * sizeof(void *));
+      /* Allocate (collectively) until the small window of every process with
+       * rank%2 == fill_par is completely full: first full-size tiny slices, then
+       * 1-byte ones, which also take up the hole left at the end, until the
+       * first allocation that spills into the big window.  The others pass 0. */
+      const size_t maxfill = gmr_pool_small_size() / 64 + 64;
+      fill = (void **) malloc(maxfill * sizeof(void *));
+      int phase = 0;          /* 0: slices of the largest tiny size; 1: 1-byte slices; 2: full */
       int spilled = 0;
-      for (size_t i = 0; i < nfill; i++) {
+      for (;;) {
         void *tmp[1024];
-        ARMCI_Malloc(tmp, (armci_size_t) (me % 2 == fill_par ? smax : 0));
-        fill[i] = tmp[me];
-        if (tmp[me] != NULL && gmr_lookup(tmp[me], me) == gb) spilled++;
+        const int filling = me % 2 == fill_par;
+        ARMCI_Malloc(tmp, (armci_size_t) (filling ? (phase == 0 ? smax : 1) : 0));
+        CHECK(nfill < maxfill, "fill %d: the small window of %d does not fill up", fill_par, me);
+        if (nfill >= maxfill) break;
+        fill[nfill++] = tmp[me];
+        if (tmp[me] != NULL && gmr_lookup(tmp[me], me) == gb) {
+          spilled++;
+          if (phase == 0) phase = 1;          /* the largest slice no longer fits: use up the rest */
+          else            phase = 2;          /* even 1 byte (the smallest block) no longer fits */
+        }
+        int pending = filling && phase < 2, any = 0;
+        MPI_Allreduce(&pending, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (!any) break;
       }
-      if (me % 2 == fill_par) CHECK(spilled > 0, "fill %d: the small window of %d never filled up", fill_par, me);
-      else                    CHECK(spilled == 0, "fill %d: process %d allocated nothing but has spilled slices", fill_par, me);
+      if (me % 2 != fill_par) CHECK(spilled == 0, "fill %d: process %d allocated nothing but has spilled slices", fill_par, me);
     }
 
     for (int pat = 0; pat < NPAT; pat++) mixed_case(pat, fill_par, gs, gb, check_ptrs);
@@ -324,7 +337,7 @@ static void mixed_sizes(int check_ptrs)
 
   /* Nothing leaked from the small window: it can be filled again without spilling. */
   if (smax > 0) {
-    const size_t rounded = (smax + 63) & ~(size_t) 63;
+    const size_t rounded = (smax + 1 + 63) & ~(size_t) 63;     /* one byte of padding, then 64-byte alignment */
     const size_t n = gmr_pool_small_size() / rounded - 1;
     void **many = (void **) malloc(n * sizeof(void *));
     int spilled = 0;

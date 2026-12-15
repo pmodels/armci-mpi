@@ -183,7 +183,8 @@ Boolean environment variables are enabled when set to a value beginning with
   Only with `ARMCI_GMR_LOOKUP=pool`: remember every live allocation of every
   process so that a pointer that is inside the pool but not inside a live
   allocation (use after free, or past the end) is rejected like any invalid
-  pointer.  Costs one more `MPI_Allgather` per `ARMCI_Free` and memory
+  pointer.  The pool pads every allocation by at least one byte, so the first
+  byte past the end is never the start of the next allocation.  Costs one more `MPI_Allgather` per `ARMCI_Free` and memory
   proportional to the number of live allocations.  Default off.
 
 `ARMCI_CHECK_OVERLAP` (boolean)
