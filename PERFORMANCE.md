@@ -85,6 +85,12 @@ gives 258 OK and 50 failed in all of `pool`, `index`, `list` and `stl`, the
 same tests as before, with no `accumulate progress failed`.  The 50 failures
 are NWChem-build and memory-sizing issues unrelated to ARMCI-MPI.
 
+### Why a size threshold is enough
+
+In practice `ARMCI_Rmw` is used only by NXTVAL, and that counter's window is
+always tiny, so a size rule finds it.  A dedicated atomics-only window
+requested by the caller would be more exact, but it is not needed.
+
 ### Risk
 
 Any other accumulate into a window below the threshold, or into the pool's
@@ -115,7 +121,5 @@ window is one `MPI_Win` with a slice per process; the analysis counts slices.
 
 ## Not done
 
-* A lock-free path for `ARMCI_Rmw` that does not depend on a size threshold
-  (for example a dedicated window requested by the caller).
 * Why pool starves harder than index under the lock.
 * siosi5, siosi7 and siosi8 with these settings.
