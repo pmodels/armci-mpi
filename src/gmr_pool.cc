@@ -362,6 +362,7 @@ size_t gmr_pool_small_size(void) { return pool != NULL ? pool->small_size : 0; }
 int gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group)
 {
   ARMCII_Assert(pool != NULL);
+  ARMCII_Assert(base_ptrs != NULL);
 
   /* The choice of arena is local: a process's slice only has to lie inside
    * one of the pool's windows, and lookups search the windows by address. */
