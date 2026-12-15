@@ -1,4 +1,16 @@
-# NXTVAL, Open MPI osc/ucx, and the single-window pool
+# Performance guidance on GMR options
+
+In 2026, we added new GMR lookup functions as well as a memory pool.
+Historically, the GMR lookup function used a linked list.
+We replaced this with an array (called "index"), which is much faster.
+We also replaced the O(n) GA array -> ARMCI allocation -> GMR -> MPI window
+situation with single-window backend.  This was initially poor because
+`NXTVAL` in NWChem calls `ARMCI_Rmw`, which locks the only window, inhibiting
+progress on other operations.  We then added a second window pool for tiny
+arrays, which is basically used for the `NXTVAL` counter.
+
+Simultaneously, we [changed NWChem](https://github.com/nwchemgit/nwchem/pull/1310)
+to just use MPI RMA directly for `NXTVAL`, which should ameliorate the locking situation.
 
 This records an investigation of why `ARMCI_GMR_LOOKUP=pool` made NWChem's
 DFT benchmark about twice as slow as `index`, what the real cause was, and
