@@ -8,6 +8,7 @@
 #include <armci.h>
 #include <debug.h>
 #include <gmr.h>
+#include <gmr_pool.h>
 
 /** Initialize Non-blocking handle.
   */
@@ -97,6 +98,7 @@ int PARMCI_NbPut(void *src, void *dst, int size, int target, armci_hdl_t *handle
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && src_mreg == NULL) {
+      gmr_check_allocation(dst, size, target);
       ARMCI_Copy(src, dst, size);
   }
   else {
@@ -136,6 +138,7 @@ int PARMCI_NbGet(void *src, void *dst, int size, int target, armci_hdl_t *handle
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && dst_mreg == NULL) {
+    gmr_check_allocation(src, size, target);
     ARMCI_Copy(src, dst, size);
   }
   else {

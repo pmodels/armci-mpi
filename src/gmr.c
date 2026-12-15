@@ -72,15 +72,6 @@ static void gmr_request_rma_end(void)
 
 #endif
 
-/* In pool mode the window is far larger than any allocation, so the window bounds check above cannot
- * see a transfer that runs past the end of an allocation: check the allocation itself.  (Index mode
- * needs no such check: every allocation is its own window.) */
-#ifdef NO_SEATBELTS
-#define gmr_check_allocation(ptr, nbytes, proc) ((void) 0)
-#else
-#define gmr_check_allocation(ptr, nbytes, proc) \
-  do { if (unlikely(!gmr_pool_range_ok((ptr), (size_t) (nbytes), (proc)))) gmr_pool_range_fail((ptr), (size_t) (nbytes), (proc)); } while (0)
-#endif
 
 
 /** Create a distributed shared memory region. Collective on ARMCI group.

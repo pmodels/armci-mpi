@@ -62,6 +62,16 @@ int  gmr_pool_valid(void *ptr, int proc);
 int  gmr_pool_range_ok(void *ptr, size_t nbytes, int proc);
 /** Abort with a message saying what is wrong with the transfer. */
 void gmr_pool_range_fail(void *ptr, size_t nbytes, int proc);
+
+/* In pool mode the window is far larger than any allocation, so the window bounds check above cannot
+ * see a transfer that runs past the end of an allocation: check the allocation itself.  (Index mode
+ * needs no such check: every allocation is its own window.) */
+#ifdef NO_SEATBELTS
+#define gmr_check_allocation(ptr, nbytes, proc) ((void) 0)
+#else
+#define gmr_check_allocation(ptr, nbytes, proc) \
+  do { if (unlikely(!gmr_pool_range_ok((ptr), (size_t) (nbytes), (proc)))) gmr_pool_range_fail((ptr), (size_t) (nbytes), (proc)); } while (0)
+#endif
 /** ARMCI_ACC_TRACE: base of the allocation containing ptr (NULL if not in the pool). */
 void *gmr_pool_alloc_base(void *ptr, int proc);
 
