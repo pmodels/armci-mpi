@@ -522,7 +522,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
     gmr_request_rma_begin();
  
-    if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+    if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
         MPI_Raccumulate(src, src_count, src_type, grp_proc,
                         (MPI_Aint) disp, dst_count, dst_type,
                         MPI_REPLACE, mreg->window, &req);
@@ -542,7 +542,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
 #endif
 
-  if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+  if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
       MPI_Accumulate(src, src_count, src_type, grp_proc,
                      (MPI_Aint) disp, dst_count, dst_type,
                      MPI_REPLACE, mreg->window);
@@ -625,7 +625,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
     gmr_request_rma_begin();
  
-    if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+    if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
         // Using the source type instead of MPI_BYTE works around an MPICH bug that appears with
         // Intel MPI 2021.10 and Cray MPI 8.1.29
         MPI_Rget_accumulate(NULL, 0, src_type /* MPI_BYTE */,
@@ -647,7 +647,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
 #endif
 
-  if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+  if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
       MPI_Get_accumulate(NULL, 0, MPI_BYTE, dst, dst_count, dst_type, grp_proc,
                          (MPI_Aint) disp, src_count, src_type, MPI_NO_OP, mreg->window);
   } else {
@@ -851,6 +851,29 @@ int gmr_get_accumulate(gmr_t *mreg, void *src, void *out, void *dst, int count,
   return gmr_get_accumulate_typed(mreg, src, count, type, out, count, type, dst, count, type, op, proc, handle);
 }
 
+/** (R)get_accumulate on an atomics-only window (see gmr_atomics_only) as one MPI_Fetch_and_op per
+  * element, which is what makes it atomic element by element anyway.  Only a count of elements of one
+  * predefined datatype can be done this way; the result is in out when this returns. */
+static void gmr_get_accumulate_by_fop(gmr_t *mreg, void *src, void *out, int count, MPI_Datatype type,
+                                      MPI_Aint disp, MPI_Op op, int grp_proc)
+{
+  MPI_Aint lb, extent;
+  MPI_Type_get_extent(type, &lb, &extent);
+
+  for (int i = 0; i < count; i++) {
+    /* MPI_NO_OP ignores the origin buffer */
+    void *origin = (op == MPI_NO_OP || src == NULL) ? (void *) ((uint8_t *) out + i*extent)
+                                                    : (void *) ((uint8_t *) src + i*extent);
+    MPI_Fetch_and_op(origin, (uint8_t *) out + i*extent, type, grp_proc, disp + i*extent, op, mreg->window);
+  }
+
+  if (ARMCII_GLOBAL_STATE.end_to_end_flush) {
+    MPI_Win_flush(grp_proc, mreg->window);
+  } else {
+    MPI_Win_flush_local(grp_proc, mreg->window);
+  }
+}
+
 /** One-sided get-accumulate operation with typed arguments.  Source and output buffer must be private.
   *
   * @param[in] mreg      Memory region
@@ -892,6 +915,23 @@ int gmr_get_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+
+  if (gmr_atomics_only(mreg)) {
+    int combiner, ni, na, nd;
+    MPI_Type_get_envelope(dst_type, &ni, &na, &nd, &combiner);
+    ARMCII_Assert_msg(combiner == MPI_COMBINER_NAMED && out_type == dst_type && out_count == dst_count &&
+                      (src == NULL || src_type == dst_type) && (src == NULL || src_count == dst_count),
+                      "get-accumulate on a tiny (acc_single_intrinsic) window needs one predefined datatype "
+                      "and equal counts; use ARMCI_INTRINSIC_MAX_ELEMS=0 and ARMCI_POOL_SMALL_MAX=0 otherwise");
+
+    gmr_get_accumulate_by_fop(mreg, src, out, dst_count, dst_type, (MPI_Aint) disp, op, grp_proc);
+
+#ifndef USE_RMA_REQUESTS
+    if (handle!=NULL) handle->target = grp_proc;
+#endif
+    /* already complete: nothing for the handle to wait for */
+    return 0;
+  }
 
 #ifdef USE_RMA_REQUESTS
 
@@ -962,7 +1002,7 @@ int gmr_fetch_and_op(gmr_t *mreg, void *src, void *out, void *dst,
   ARMCII_Assert_msg(disp <= mreg->slices[proc].size, "Transfer is out of range");
 
   /* osc/ucx aborts on MPI_Rget_accumulate in a window created with acc_single_intrinsic */
-  if (ARMCII_GLOBAL_STATE.use_request_atomics && !mreg->single_intrinsic) {
+  if (ARMCII_GLOBAL_STATE.use_request_atomics && !gmr_atomics_only(mreg)) {
 
     MPI_Request req;
     MPI_Rget_accumulate(src, 1, type, out, 1, type, grp_proc, (MPI_Aint) disp, 1, type, op, mreg->window, &req);

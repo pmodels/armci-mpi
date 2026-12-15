@@ -34,9 +34,15 @@ typedef struct gmr_s {
   struct gmr_s           *next;
   gmr_slice_t            *slices;         /* Array of GMR slices for this allocation                        */
   int                     nslices;
-  bool                    single_intrinsic; /* window created with acc_single_intrinsic=true: only MPI_Fetch_and_op may be used */
+  bool                    single_intrinsic; /* window created with acc_single_intrinsic=true (see gmr_atomics_only) */
   bool                    unified;        /* separate/unified attribute of the window                       */
 } gmr_t;
+
+/** True if the window is one of the tiny ones (the pool's small window, or a window below
+  * ARMCI_INTRINSIC_MAX_ELEMS), created with the info key acc_single_intrinsic=true.  Open MPI's
+  * osc/ucx then runs MPI_Fetch_and_op and MPI_Accumulate natively but aborts on
+  * (R)get_accumulate, so atomics with a result must be issued as MPI_Fetch_and_op on those windows. */
+static inline int gmr_atomics_only(const gmr_t *mreg) { return mreg->single_intrinsic; }
 
 gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group);
 gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group, int single_intrinsic);

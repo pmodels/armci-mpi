@@ -269,6 +269,52 @@ static void mixed_case(int pat, int fill_par, gmr_t *gs, gmr_t *gb, int check_pt
     ARMCI_Barrier();
   }
 
+  /* get-accumulate through the gmr interface: on a tiny window (gmr_atomics_only) this must become
+   * element-wise MPI_Fetch_and_op, because osc/ucx aborts on MPI_Get_accumulate there */
+  {
+    long inc[4] = {1, 1, 1, 1}, out[4];
+    const int mine_n = (int) (sz[me] / 8 < 4 ? sz[me] / 8 : 4);
+    int ok = 1;
+    if (sz[me] > 0) memset(pt[me], 0, (size_t) sz[me]);
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    for (int d = 0; d < nproc; d++) {
+      const int n = (int) (sz[d] / 8 < 4 ? sz[d] / 8 : 4);
+      if (n == 0) continue;
+      gmr_t *m = gmr_lookup(pt[d], d);
+      gmr_get_accumulate(m, inc, out, pt[d], n, MPI_LONG, MPI_SUM, d, NULL);
+      for (int j = 0; j < n; j++) if (out[j] < 0 || out[j] >= nproc) ok = 0;
+    }
+    CHECK(ok, "pattern %d fill %d: get-accumulate returned a value outside [0,%d)", pat, fill_par, nproc);
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    for (int j = 0; j < mine_n; j++)
+      CHECK(((long *) pt[me])[j] == nproc, "pattern %d fill %d: get-accumulate element %d is %ld, expected %d",
+            pat, fill_par, j, ((long *) pt[me])[j], nproc);
+    ARMCI_Barrier();
+
+    /* read through get-accumulate(NO_OP) */
+    for (int d = 0; d < nproc; d++) {
+      const int n = (int) (sz[d] / 8 < 4 ? sz[d] / 8 : 4);
+      if (n == 0) continue;
+      gmr_get_accumulate(gmr_lookup(pt[d], d), inc, out, pt[d], n, MPI_LONG, MPI_NO_OP, d, NULL);
+      for (int j = 0; j < n; j++) CHECK(out[j] == nproc, "pattern %d fill %d: NO_OP read gave %ld, expected %d", pat, fill_par, out[j], nproc);
+    }
+    ARMCI_Barrier();
+
+    /* swap: one writer per target */
+    {
+      const int d = (me + 1) % nproc, src = (me + nproc - 1) % nproc;
+      long val = 1000 + me, old = -1;
+      if (sz[d] >= 8) gmr_get_accumulate(gmr_lookup(pt[d], d), &val, &old, pt[d], 1, MPI_LONG, MPI_REPLACE, d, NULL);
+      if (sz[d] >= 8) CHECK(old == nproc, "pattern %d fill %d: swap returned %ld, expected %d", pat, fill_par, old, nproc);
+      ARMCI_AllFence();
+      ARMCI_Barrier();
+      if (sz[me] >= 8) CHECK(*(long *) pt[me] == 1000 + src, "pattern %d fill %d: swapped value is %ld, expected %d", pat, fill_par, *(long *) pt[me], 1000 + src);
+      ARMCI_Barrier();
+    }
+  }
+
   ARMCI_Free(pt[me]);
   if (check_ptrs) {
     for (int p = 0; p < nproc; p++)
@@ -289,6 +335,9 @@ static void mixed_sizes(int check_ptrs)
     gb = gmr_lookup(b[me], me);
     gs = smax > 0 ? gmr_lookup(a[me], me) : NULL;
     CHECK(gb != NULL && (smax == 0 || (gs != NULL && gs != gb)), "could not tell the small and big windows apart");
+    /* the small window only runs fetch-and-op natively; the big one takes every atomic */
+    CHECK(gb != NULL && !gmr_atomics_only(gb), "the big window is marked atomics-only");
+    CHECK(smax == 0 || (gs != NULL && gmr_atomics_only(gs)), "the small window is not marked atomics-only");
     ARMCI_Free(b[me]);
     ARMCI_Free(a[me]);
   }
