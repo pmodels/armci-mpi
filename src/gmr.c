@@ -17,11 +17,15 @@
 
 #ifdef USE_RMA_REQUESTS
 
-#if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
+#if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION == 5) && \
+                         defined(OMPI_MINOR_VERSION) && (OMPI_MINOR_VERSION == 0) && \
+                         defined(OMPI_RELEASE_VERSION) && (OMPI_RELEASE_VERSION <= 11)
 /* Open MPI's UCX OSC component implements each request-based RMA operation
  * with a nonblocking UCX worker flush.  UCX aborts when the 255th unfinished
  * flush overflows its eight-bit endpoint reference count.  Bound operations
- * process-wide because the affected worker is shared by handles and windows. */
+ * process-wide because the affected worker is shared by handles and windows.
+ * https://github.com/open-mpi/ompi/issues/14192 is the issue,
+ * which is likely fixed in the 5.0.11 release... */
 #define ARMCII_OMPI_REQUEST_RMA_LIMIT 128
 #ifdef HAVE_PTHREADS
 /* Threads can issue request-based RMA concurrently under MPI_THREAD_MULTIPLE.
