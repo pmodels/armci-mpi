@@ -12,6 +12,9 @@
   *     is full they spill into the big one;
   *   - allocations are disjoint and RMA into them works, between all pairs;
   *   - zero-sized allocations on some processes work;
+  *   - sizes that differ between processes work, in particular slices of one
+  *     allocation in different windows, on both sides of ARMCI_POOL_SMALL_MAX,
+  *     with the small window full on some processes only (mixed_sizes);
   *   - freeing coalesces: after freeing everything (in LIFO, in interleaved,
   *     and in reverse-interleaved order) a block almost as large as the whole
   *     slab can be allocated again;
@@ -74,7 +77,9 @@ static void check_block(int b, int check_ptrs)
       CHECK(first == *w, "block %d on %d: not in the expected pool window", b, p);
     }
 
-    if (check_ptrs) {
+    /* The pool aligns to 64 bytes: if the size is a multiple of that, the next
+     * allocation can start exactly one past the end, and that is a valid address. */
+    if (check_ptrs && sz % 64 != 0) {
       CHECK(gmr_lookup(base + sz, p) == NULL, "block %d on %d: one past the end is not rejected", b, p);
     }
   }
@@ -130,6 +135,210 @@ static void whole_slab(const char *when)
     CHECK(gmr_lookup((char *) big[me] + n - 1, me) != NULL, "%s: big block not found", when);
   }
   ARMCI_Free(big[me]);
+}
+
+
+/* ------------------------------------------------------------------------- *
+ * Non-uniform sizes.  ARMCI_Malloc's size is per process, and the pool picks
+ * the window (small or big) per process, so one allocation can have slices in
+ * different windows, be empty on some processes, and sit on either side of
+ * ARMCI_POOL_SMALL_MAX.  Each pattern gives a size to every process; for each
+ * one the test checks which window each slice landed in, and that put, get,
+ * accumulate and fetch-and-add work between every pair of processes.
+ * ------------------------------------------------------------------------- */
+
+#define NPAT 8
+
+static long msize(int pat, int r)
+{
+  const long smax = (long) gmr_pool_small_max();
+  const long tiny = 8;
+  const long edge = smax > 0 ? smax : 256;           /* the largest tiny size */
+  const long over = edge + 1;                        /* the smallest size that is not */
+  switch (pat) {
+    case 0:  return r == 0 ? tiny : 0;               /* one process, like NXTVAL's counter */
+    case 1:  return r == 0 ? 0 : tiny;               /* everyone but one */
+    case 2:  return r % 2 == 0 ? tiny : over;        /* tiny and big side by side */
+    case 3:  return r % 2 == 0 ? edge : over;        /* exactly on the boundary */
+    case 4:  switch (r % 4) { case 0: return 0; case 1: return tiny; case 2: return over; default: return edge; }
+    case 5:  return 0;                               /* nobody allocates anything */
+    case 6:  return tiny + (r * 2 * over) / (nproc > 1 ? nproc - 1 : 1);   /* crosses the boundary with the rank */
+    default: return r % 2 == 0 ? over : tiny;
+  }
+}
+
+/* Is a slice of this size on process r expected to be in the small window?
+ * fill_par >= 0 means the small window of the processes with rank%2==fill_par is full. */
+static int expect_small(long sz, int r, int fill_par)
+{
+  if (gmr_pool_small_max() == 0 || sz <= 0 || sz > (long) gmr_pool_small_max()) return 0;
+  if (fill_par >= 0 && r % 2 == fill_par) return 0;
+  return 1;
+}
+
+static char mixbyte(int pat, int k, int src, long i)
+{
+  return (char) ((pat * 53 + k * 31 + src * 7 + i) & 0xff);
+}
+
+static void mixed_case(int pat, int fill_par, gmr_t *gs, gmr_t *gb, int check_ptrs)
+{
+  long  sz[1024];
+  void *pt[1024];
+
+  for (int p = 0; p < nproc; p++) sz[p] = msize(pat, p);
+  ARMCI_Malloc(pt, (armci_size_t) sz[me]);
+
+  /* where did every slice land? */
+  for (int p = 0; p < nproc; p++) {
+    if (sz[p] == 0) { CHECK(pt[p] == NULL, "pattern %d fill %d: empty slice on %d has a pointer", pat, fill_par, p); continue; }
+    char *base = (char *) pt[p];
+    CHECK(base != NULL, "pattern %d fill %d: no pointer for process %d", pat, fill_par, p);
+    if (base == NULL) continue;
+    gmr_t *first = gmr_lookup(base, p);
+    gmr_t *last  = gmr_lookup(base + sz[p] - 1, p);
+    CHECK(first != NULL && first == last, "pattern %d fill %d: slice of %d (%ld bytes) not found", pat, fill_par, p, sz[p]);
+    CHECK(first == (expect_small(sz[p], p, fill_par) ? gs : gb),
+          "pattern %d fill %d: slice of %d (%ld bytes) is in the %s window, expected the %s one",
+          pat, fill_par, p, sz[p], first == gs ? "small" : "big", expect_small(sz[p], p, fill_par) ? "small" : "big");
+    if (check_ptrs && sz[p] % 64 != 0) CHECK(gmr_lookup(base + sz[p], p) == NULL, "pattern %d fill %d: one past the end of %d is not rejected", pat, fill_par, p);
+  }
+
+  /* put and get between every pair: in round k, p writes to p+k */
+  for (int k = 0; k < nproc; k++) {
+    const int d = (me + k) % nproc, s = (me + nproc - k) % nproc;
+    char *buf = NULL;
+    if (sz[d] > 0) {
+      buf = (char *) malloc((size_t) sz[d]);
+      for (long i = 0; i < sz[d]; i++) buf[i] = mixbyte(pat, k, me, i);
+      ARMCI_Put(buf, pt[d], (int) sz[d], d);
+    }
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    if (sz[me] > 0) {
+      const char *mine = (const char *) pt[me];
+      for (long i = 0; i < sz[me]; i++)
+        if (mine[i] != mixbyte(pat, k, s, i)) { errors++; printf("[%d] pattern %d fill %d round %d: bad byte %ld after put\n", me, pat, fill_par, k, i); break; }
+    }
+    ARMCI_Barrier();
+    if (sz[d] > 0) {
+      memset(buf, 0, (size_t) sz[d]);
+      ARMCI_Get(pt[d], buf, (int) sz[d], d);
+      for (long i = 0; i < sz[d]; i++)
+        if (buf[i] != mixbyte(pat, k, me, i)) { errors++; printf("[%d] pattern %d fill %d round %d: bad byte %ld on get\n", me, pat, fill_par, k, i); break; }
+      free(buf);
+    }
+    ARMCI_Barrier();
+  }
+
+  /* accumulate: every process adds 1 to up to 4 longs of every slice */
+  {
+    long one[4] = {1, 1, 1, 1}, scale = 1;
+    const int mine_n = (int) (sz[me] / 8 < 4 ? sz[me] / 8 : 4);
+    if (sz[me] > 0) memset(pt[me], 0, (size_t) sz[me]);
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    for (int d = 0; d < nproc; d++) {
+      const int n = (int) (sz[d] / 8 < 4 ? sz[d] / 8 : 4);
+      if (n > 0) ARMCI_Acc(ARMCI_ACC_LNG, &scale, one, pt[d], 8 * n, d);
+    }
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    for (int j = 0; j < mine_n; j++) {
+      const long v = ((long *) pt[me])[j];
+      CHECK(v == nproc, "pattern %d fill %d: accumulated element %d is %ld, expected %d", pat, fill_par, j, v, nproc);
+    }
+    ARMCI_Barrier();
+  }
+
+  /* fetch-and-add on the first long of every slice */
+  {
+    long out = -1;
+    int  total_ok = 1;
+    if (sz[me] >= 8) *(long *) pt[me] = 0;
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    for (int d = 0; d < nproc; d++)
+      if (sz[d] >= 8) {
+        ARMCI_Rmw(ARMCI_FETCH_AND_ADD_LONG, &out, pt[d], 1, d);
+        if (out < 0 || out >= nproc) total_ok = 0;
+      }
+    CHECK(total_ok, "pattern %d fill %d: fetch-and-add returned a value outside [0,%d)", pat, fill_par, nproc);
+    ARMCI_AllFence();
+    ARMCI_Barrier();
+    if (sz[me] >= 8) CHECK(*(long *) pt[me] == nproc, "pattern %d fill %d: counter is %ld, expected %d", pat, fill_par, *(long *) pt[me], nproc);
+    ARMCI_Barrier();
+  }
+
+  ARMCI_Free(pt[me]);
+  if (check_ptrs) {
+    for (int p = 0; p < nproc; p++)
+      if (sz[p] > 0) CHECK(gmr_lookup(pt[p], p) == NULL, "pattern %d fill %d: freed slice of %d is still found", pat, fill_par, p);
+  }
+}
+
+static void mixed_sizes(int check_ptrs)
+{
+  const size_t smax = gmr_pool_small_max();
+  gmr_t *gs = NULL, *gb = NULL;
+
+  /* the two windows, when nothing else is allocated */
+  {
+    void *a[1024], *b[1024];
+    ARMCI_Malloc(a, (armci_size_t) 8);
+    ARMCI_Malloc(b, (armci_size_t) (smax + 4096));
+    gb = gmr_lookup(b[me], me);
+    gs = smax > 0 ? gmr_lookup(a[me], me) : NULL;
+    CHECK(gb != NULL && (smax == 0 || (gs != NULL && gs != gb)), "could not tell the small and big windows apart");
+    ARMCI_Free(b[me]);
+    ARMCI_Free(a[me]);
+  }
+
+  /* fill_par: -1 = the small window is empty everywhere; 0 or 1 = it is full on
+   * the even or on the odd processes only, so those spill into the big window
+   * while the others do not. */
+  for (int fill_par = -1; fill_par <= 1; fill_par++) {
+    if (fill_par >= 0 && (smax == 0 || nproc < 2)) continue;
+
+    size_t nfill = 0;
+    void **fill = NULL;
+    if (fill_par >= 0) {
+      nfill = gmr_pool_small_size() / smax + 16;
+      fill = (void **) malloc(nfill * sizeof(void *));
+      int spilled = 0;
+      for (size_t i = 0; i < nfill; i++) {
+        void *tmp[1024];
+        ARMCI_Malloc(tmp, (armci_size_t) (me % 2 == fill_par ? smax : 0));
+        fill[i] = tmp[me];
+        if (tmp[me] != NULL && gmr_lookup(tmp[me], me) == gb) spilled++;
+      }
+      if (me % 2 == fill_par) CHECK(spilled > 0, "fill %d: the small window of %d never filled up", fill_par, me);
+      else                    CHECK(spilled == 0, "fill %d: process %d allocated nothing but has spilled slices", fill_par, me);
+    }
+
+    for (int pat = 0; pat < NPAT; pat++) mixed_case(pat, fill_par, gs, gb, check_ptrs);
+
+    for (size_t i = nfill; i-- > 0; ) ARMCI_Free(fill[i]);
+    free(fill);
+  }
+
+  /* Nothing leaked from the small window: it can be filled again without spilling. */
+  if (smax > 0) {
+    const size_t rounded = (smax + 63) & ~(size_t) 63;
+    const size_t n = gmr_pool_small_size() / rounded - 1;
+    void **many = (void **) malloc(n * sizeof(void *));
+    int spilled = 0;
+    for (size_t i = 0; i < n; i++) {
+      void *tmp[1024];
+      ARMCI_Malloc(tmp, (armci_size_t) smax);
+      many[i] = tmp[me];
+      if (gmr_lookup(tmp[me], me) != gs) spilled++;
+    }
+    CHECK(spilled == 0, "after the mixed-size tests %d of %lu tiny slices do not fit in the small window (leak)", spilled, (unsigned long) n);
+    for (size_t i = n; i-- > 0; ) ARMCI_Free(many[i]);
+    free(many);
+  }
+  whole_slab("after mixed sizes");
 }
 
 int main(int argc, char **argv)
@@ -260,6 +469,8 @@ int main(int argc, char **argv)
     ARMCI_Free(ctr[me]);
     whole_slab("after small allocations");
   }
+
+  mixed_sizes(check_ptrs);
 
   long total_errors = 0;
   MPI_Allreduce(&errors, &total_errors, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
