@@ -59,22 +59,27 @@ here, which were encountered in the development of ARMCI-MPI but not since.
 
 ## MPI libraries
 
-If you are using Open-MPI and having problems, please try an MPICH-based implementation instead.
-If this solves the problem, then file a bug with Open-MPI and tell them to fix their
-RMA and/or datatypes implementation again.
+If you are using Open-MPI and having problems, upgrade to the latest Open-MPI release.
+Open-MPI historically was very bad at RMA, but is much better starting in the 5.0 release.
+The Open-MPI 5.0 release fixed most of the datatypes issues and has a pure RDMA implementation
+of RMA for the UCX back-end, which has been shown to perform quite well with NWChem.
+([NWChem benchmarks](https://www.hpcadvisorycouncil.com/pdf/NWChem_01302023.pdf))
 
-Open-MPI does not have a monopoly on RMA bugs, and we have observed RMA bugs in MPICH itself and
-Cray MPI over the years.  Because ARMCI-MPI is tested regularly at Argonne (or at least I hope it is),
-the MPICH bugs should be less common now.  Cray MPI is not tested regularly anymore but we assume
-the bugs of the past are resolved.
+While MPICH is usually the most correct implementation, and we have observed RMA bugs in MPICH itself and
+Cray MPI over the years.  The most common issues we have seen are related to shared-memory;
+disabling `MPI_Win_allocate` as noted above will reveal many of these (because `MPI_Win_create`
+doesn't allow interprocess shared-memory access in most cases, it disables those code paths).
 
-While Intel MPI was problematic a few years ago, in the past five years, there have been significant
+While Intel MPI was problematic prior to circa 2015, there have been significant
 improvements in their implementation of RMA and we can recommend it in most cases.
+The biggest issue with Intel MPI is the weaker support for InfiniBand, because it
+uses OFI instead of UCX (at least it did the last time I looked).
 
-MVAPICH2 is generally good at RMA and the recommended MPI-3 RMA implementation on InfiniBand platforms.
+MVAPICH is generally good at RMA and the recommended MPI-3 RMA implementation on InfiniBand platforms.
+It is common for MVAPICH to inherit MPICH bugs related to shared-memory.
 
 ## Performance
 
 Debugging RMA performance is not a simple task and not covered in this document.
 
-If you are interested in this topic, email Jeff.
+See [PROFILING.md](PROFILING.md).
