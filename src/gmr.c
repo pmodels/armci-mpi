@@ -72,6 +72,17 @@ static void gmr_request_rma_end(void)
 
 #endif
 
+/* In pool mode the window is far larger than any allocation, so the window bounds check above cannot
+ * see a transfer that runs past the end of an allocation: check the allocation itself.  (Index mode
+ * needs no such check: every allocation is its own window.) */
+#ifdef NO_SEATBELTS
+#define gmr_check_allocation(ptr, nbytes, proc) ((void) 0)
+#else
+#define gmr_check_allocation(ptr, nbytes, proc) \
+  do { if (unlikely(!gmr_pool_range_ok((ptr), (size_t) (nbytes), (proc)))) gmr_pool_range_fail((ptr), (size_t) (nbytes), (proc)); } while (0)
+#endif
+
+
 /** Create a distributed shared memory region. Collective on ARMCI group.
   *
   * @param[in]  local_size Size of the local slice of the memory region.
@@ -513,6 +524,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -616,6 +628,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
   MPI_Type_get_true_extent(src_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + src_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (src != MPI_BOTTOM) gmr_check_allocation(src, src_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -785,6 +798,7 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -915,6 +929,7 @@ int gmr_get_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
 
   if (gmr_atomics_only(mreg)) {
     int combiner, ni, na, nd;
@@ -1000,6 +1015,7 @@ int gmr_fetch_and_op(gmr_t *mreg, void *src, void *out, void *dst,
   // Perform checks
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp <= mreg->slices[proc].size, "Transfer is out of range");
+  { int tsize; MPI_Type_size(type, &tsize); gmr_check_allocation(dst, tsize, proc); }
 
   /* osc/ucx aborts on MPI_Rget_accumulate in a window created with acc_single_intrinsic */
   if (ARMCII_GLOBAL_STATE.use_request_atomics && !gmr_atomics_only(mreg)) {

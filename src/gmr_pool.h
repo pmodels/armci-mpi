@@ -56,6 +56,12 @@ int  gmr_pool_free(void *ptr, ARMCI_Group *group);
   * with ARMCI_CHECK_POINTERS=1, which makes the pool remember the live
   * allocations of every process; returns 1 if the pool does not do that. */
 int  gmr_pool_valid(void *ptr, int proc);
+/** Pool mode: do the nbytes at ptr on process proc lie inside one live allocation?  (Always true when
+  * the pool is not active.)  The pool's window spans many allocations, so MPI cannot catch a transfer
+  * that runs off the end of one; every remote put, get and atomic checks this instead. */
+int  gmr_pool_range_ok(void *ptr, size_t nbytes, int proc);
+/** Abort with a message saying what is wrong with the transfer. */
+void gmr_pool_range_fail(void *ptr, size_t nbytes, int proc);
 /** ARMCI_ACC_TRACE: base of the allocation containing ptr (NULL if not in the pool). */
 void *gmr_pool_alloc_base(void *ptr, int proc);
 

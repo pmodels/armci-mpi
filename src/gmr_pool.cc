@@ -50,6 +50,7 @@
   */
 
 #include <mpi.h>
+#include <algorithm>
 #include <map>
 #include <new>
 #include <vector>
@@ -175,40 +176,65 @@ private:
 
 /* ------------------------------------------------------------------------- */
 
-/** For ARMCI_CHECK_POINTERS: the live allocations of every process. */
+/** The live allocations of every process, sorted by address.  The pool's window is much bigger than
+  * any allocation, so MPI's own bounds check cannot tell that a transfer runs off the end of an
+  * allocation (index mode, where every allocation is a window, gets that for free); this table can. */
 class LiveTable {
 public:
   void add(int proc, uintptr_t base, size_t size) {
     if ((size_t) proc >= per_proc.size()) per_proc.resize((size_t) proc + 1);
-    per_proc[(size_t) proc][base] = size;
+    Vec &v = per_proc[(size_t) proc];
+    Vec::iterator it = std::lower_bound(v.begin(), v.end(), base, ByBase());
+    if (it != v.end() && it->base == base) it->size = size;
+    else                                   v.insert(it, Alloc(base, size));
   }
 
   void remove(int proc, uintptr_t base) {
-    if ((size_t) proc < per_proc.size()) per_proc[(size_t) proc].erase(base);
+    if ((size_t) proc >= per_proc.size()) return;
+    Vec &v = per_proc[(size_t) proc];
+    Vec::iterator it = std::lower_bound(v.begin(), v.end(), base, ByBase());
+    if (it != v.end() && it->base == base) v.erase(it);
+  }
+
+  /** The live allocation containing p: false if there is none. */
+  bool find(int proc, uintptr_t p, uintptr_t *base, size_t *size) const {
+    if (proc < 0 || (size_t) proc >= per_proc.size()) return false;
+    const Vec &v = per_proc[(size_t) proc];
+    Vec::const_iterator it = std::upper_bound(v.begin(), v.end(), p, ByBaseUp());   /* first base > p */
+    if (it == v.begin()) return false;
+    --it;
+    if (p - it->base >= it->size) return false;
+    *base = it->base;
+    *size = it->size;
+    return true;
   }
 
   /** Base of the live allocation containing p, or 0. */
   uintptr_t base_of(int proc, uintptr_t p) const {
-    if (proc < 0 || (size_t) proc >= per_proc.size()) return 0;
-    const AddrMap &m = per_proc[(size_t) proc];
-    AddrMap::const_iterator it = m.upper_bound(p);
-    if (it == m.begin()) return 0;
-    --it;
-    return p - it->first < it->second ? it->first : 0;
+    uintptr_t b; size_t n;
+    return find(proc, p, &b, &n) ? b : 0;
   }
 
-  bool contains(int proc, uintptr_t p) const {
-    if (proc < 0 || (size_t) proc >= per_proc.size()) return false;
-    const AddrMap &m = per_proc[(size_t) proc];
-    AddrMap::const_iterator it = m.upper_bound(p);      /* first base > p */
-    if (it == m.begin()) return false;
-    --it;
-    return p - it->first < it->second;
+  bool contains(int proc, uintptr_t p) const { return base_of(proc, p) != 0; }
+
+  /** Do the n bytes at p lie inside one live allocation? */
+  bool range_ok(int proc, uintptr_t p, size_t n) const {
+    if (n == 0) return true;                       /* nothing is transferred */
+    uintptr_t b; size_t sz;
+    if (!find(proc, p, &b, &sz)) return false;
+    return n <= sz - (size_t) (p - b);
   }
 
 private:
-  typedef std::map<uintptr_t, size_t> AddrMap;
-  std::vector<AddrMap> per_proc;
+  struct Alloc {
+    Alloc(uintptr_t b, size_t s) : base(b), size(s) {}
+    uintptr_t base;
+    size_t    size;
+  };
+  struct ByBase   { bool operator()(const Alloc &a, uintptr_t b) const { return a.base < b; } };
+  struct ByBaseUp { bool operator()(uintptr_t b, const Alloc &a) const { return b < a.base; } };
+  typedef std::vector<Alloc> Vec;
+  std::vector<Vec> per_proc;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -408,7 +434,7 @@ int gmr_pool_malloc(void **base_ptrs, armci_size_t size, ARMCI_Group *group)
 
   for (int i = 0; i < group->size; i++) base_ptrs[i] = all[(size_t) i].base;
 
-  if (ARMCII_GLOBAL_STATE.check_pointers || ARMCII_GLOBAL_STATE.acc_trace) {
+  {
     const std::vector<int> w = world_ranks(group);
     pool->big->lock();
     for (int i = 0; i < group->size; i++) {
@@ -443,7 +469,7 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
     if (!ok) ARMCII_Error("gmr_pool_free: invalid shared pointer %p (not a live allocation, or freed twice)\n", ptr);
   }
 
-  if (ARMCII_GLOBAL_STATE.check_pointers || ARMCII_GLOBAL_STATE.acc_trace) {
+  {
     /* Learn which allocations this free retires on the other processes. */
     std::vector<void *> all((size_t) group->size);
     MPI_Allgather(&ptr, sizeof(void *), MPI_BYTE,
@@ -457,6 +483,31 @@ int gmr_pool_free(void *ptr, ARMCI_Group *group)
   }
 
   return 0;
+}
+
+int gmr_pool_range_ok(void *ptr, size_t nbytes, int proc)
+{
+  if (pool == NULL) return 1;
+  pool->big->lock();
+  const bool ok = pool->live.range_ok(proc, (uintptr_t) ptr, nbytes);
+  pool->big->unlock();
+  return ok;
+}
+
+void gmr_pool_range_fail(void *ptr, size_t nbytes, int proc)
+{
+  uintptr_t base = 0;
+  size_t    size = 0;
+  pool->big->lock();
+  const bool found = pool->live.find(proc, (uintptr_t) ptr, &base, &size);
+  pool->big->unlock();
+
+  if (found)
+    ARMCII_Error("a transfer of %lu bytes at %p on process %d runs past the end of the allocation [%p, %p) "
+                 "of %lu bytes\n", (unsigned long) nbytes, ptr, proc, (void *) base, (void *) (base + size), (unsigned long) size);
+  else
+    ARMCII_Error("a transfer of %lu bytes at %p on process %d is not inside a live allocation "
+                 "(freed memory, or the pool's padding)\n", (unsigned long) nbytes, ptr, proc);
 }
 
 void *gmr_pool_alloc_base(void *ptr, int proc)

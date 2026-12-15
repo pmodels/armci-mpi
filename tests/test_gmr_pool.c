@@ -200,6 +200,13 @@ static void mixed_case(int pat, int fill_par, gmr_t *gs, gmr_t *gb, int check_pt
     CHECK(first == (expect_small(sz[p], p, fill_par) ? gs : gb),
           "pattern %d fill %d: slice of %d (%ld bytes) is in the %s window, expected the %s one",
           pat, fill_par, p, sz[p], first == gs ? "small" : "big", expect_small(sz[p], p, fill_par) ? "small" : "big");
+    /* the whole slice, and nothing more */
+    CHECK(gmr_pool_range_ok(base, (size_t) sz[p], p), "pattern %d fill %d: the whole slice of %d is not accepted", pat, fill_par, p);
+    CHECK(gmr_pool_range_ok(base + sz[p] - 1, 1, p), "pattern %d fill %d: the last byte of %d is not accepted", pat, fill_par, p);
+    CHECK(!gmr_pool_range_ok(base, (size_t) sz[p] + 1, p), "pattern %d fill %d: one byte too many on %d is accepted", pat, fill_par, p);
+    CHECK(!gmr_pool_range_ok(base + sz[p] - 1, 2, p), "pattern %d fill %d: a transfer from the last byte of %d on is accepted", pat, fill_par, p);
+    CHECK(!gmr_pool_range_ok(base, (size_t) sz[p] + 64, p), "pattern %d fill %d: a transfer into what follows %d is accepted", pat, fill_par, p);
+    CHECK(!gmr_pool_range_ok(base + sz[p], 1, p), "pattern %d fill %d: the byte past the end of %d is accepted", pat, fill_par, p);
     if (check_ptrs) CHECK(gmr_lookup(base + sz[p], p) == NULL, "pattern %d fill %d: one past the end of %d is not rejected", pat, fill_par, p);
   }
 
@@ -316,6 +323,8 @@ static void mixed_case(int pat, int fill_par, gmr_t *gs, gmr_t *gb, int check_pt
   }
 
   ARMCI_Free(pt[me]);
+  for (int p = 0; p < nproc; p++)
+    if (sz[p] > 0) CHECK(!gmr_pool_range_ok(pt[p], 1, p), "pattern %d fill %d: a transfer into the freed slice of %d is accepted", pat, fill_par, p);
   if (check_ptrs) {
     for (int p = 0; p < nproc; p++)
       if (sz[p] > 0) CHECK(gmr_lookup(pt[p], p) == NULL, "pattern %d fill %d: freed slice of %d is still found", pat, fill_par, p);
