@@ -23,7 +23,22 @@
  * flush overflows its eight-bit endpoint reference count.  Bound operations
  * process-wide because the affected worker is shared by handles and windows. */
 #define ARMCII_OMPI_REQUEST_RMA_LIMIT 128
+#ifdef HAVE_PTHREADS
+/* Threads can issue request-based RMA concurrently under MPI_THREAD_MULTIPLE.
+ * The count is only a bound with a wide margin (128 of 255), so relaxed
+ * ordering is enough: two threads may both flush, or one may increment as
+ * another resets, without harm. */
+#include <stdatomic.h>
+static atomic_uint ompi_request_rma_issued = 0;
+#define ARMCII_RMA_ISSUED_LOAD()  atomic_load_explicit(&ompi_request_rma_issued, memory_order_relaxed)
+#define ARMCII_RMA_ISSUED_RESET() atomic_store_explicit(&ompi_request_rma_issued, 0, memory_order_relaxed)
+#define ARMCII_RMA_ISSUED_INC()   ((void) atomic_fetch_add_explicit(&ompi_request_rma_issued, 1, memory_order_relaxed))
+#else
 static unsigned int ompi_request_rma_issued = 0;
+#define ARMCII_RMA_ISSUED_LOAD()  (ompi_request_rma_issued)
+#define ARMCII_RMA_ISSUED_RESET() (ompi_request_rma_issued = 0)
+#define ARMCII_RMA_ISSUED_INC()   ((void) ++ompi_request_rma_issued)
+#endif
 #endif
 
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
@@ -37,9 +52,9 @@ static void gmr_flush_local_all_cb(gmr_t *mreg, void *ctx)
 static void gmr_request_rma_begin(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
-  if (ompi_request_rma_issued >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
+  if (ARMCII_RMA_ISSUED_LOAD() >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
     gmr_registry_for_each(gmr_flush_local_all_cb, NULL);
-    ompi_request_rma_issued = 0;
+    ARMCII_RMA_ISSUED_RESET();
   }
 #endif
 }
@@ -47,7 +62,7 @@ static void gmr_request_rma_begin(void)
 static void gmr_request_rma_end(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
-  ++ompi_request_rma_issued;
+  ARMCII_RMA_ISSUED_INC();
 #endif
 }
 
