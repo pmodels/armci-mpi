@@ -15,12 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef HAVE_PTHREADS
-/* Serializes window creation/destruction against request-based RMA in flight
- * (see gmr_request_rma_begin/end).  The registry has its own lock. */
-static pthread_mutex_t gmr_list_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
-
 #ifdef USE_RMA_REQUESTS
 
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
@@ -43,13 +37,6 @@ static void gmr_flush_local_all_cb(gmr_t *mreg, void *ctx)
 static void gmr_request_rma_begin(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
   if (ompi_request_rma_issued >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
     gmr_registry_for_each(gmr_flush_local_all_cb, NULL);
     ompi_request_rma_issued = 0;
@@ -61,13 +48,6 @@ static void gmr_request_rma_end(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
   ++ompi_request_rma_issued;
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
 #endif
 }
 
@@ -317,22 +297,8 @@ gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *gro
 #endif
   }
 
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
   /* Add the new region to the registry of windows */
   gmr_registry_add(mreg);
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
 
   return mreg;
 }
@@ -387,22 +353,8 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
   /* If it's still not found, the user may have passed the wrong group */
   ARMCII_Assert_msg(mreg != NULL, "Could not locate the desired allocation");
 
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
   /* Remove from the registry of mem regions */
   gmr_registry_remove(mreg);
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
 
   ARMCII_Assert_msg(mreg->window != MPI_WIN_NULL, "A non-null mreg contains a null window.");
   MPI_Win_unlock_all(mreg->window);
