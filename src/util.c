@@ -63,12 +63,7 @@ void PARMCI_Barrier(void) {
   * @param[in] proc Process to target
   */
 void PARMCI_Fence(int proc) {
-  gmr_t *cur_mreg = gmr_list;
-
-  while (cur_mreg) {
-    gmr_flush(cur_mreg, proc, 0);
-    cur_mreg = cur_mreg->next;
-  }
+  gmr_flush_proc_all_windows(proc, 0);
   return;
 }
 
@@ -86,12 +81,7 @@ void PARMCI_Fence(int proc) {
 /** Wait for remote completion on all one-sided operations.
   */
 void PARMCI_AllFence(void) {
-  gmr_t *cur_mreg = gmr_list;
-
-  while (cur_mreg) {
-    gmr_flushall(cur_mreg, 0);
-    cur_mreg = cur_mreg->next;
-  }
+  gmr_flush_all_windows(0);
   return;
 }
 
@@ -137,8 +127,7 @@ void ARMCII_Bzero(void *buf, armci_size_t size) {
 }
 
 void ARMCII_Set_accumulate_granularity(MPI_Info info, MPI_Aint size) {
-  const int granularity =
-      size <= 128 ? 1 : ARMCII_GLOBAL_STATE.accumulate_granularity;
+  const int granularity = (size <= 128) ? 1 : ARMCII_GLOBAL_STATE.accumulate_granularity;
   char value[32] = {0};
   snprintf(value, sizeof(value), "%d", granularity);
   MPI_Info_set(info, "mpi_accumulate_granularity", value);
@@ -239,10 +228,5 @@ int ARMCII_Is_win_unified(MPI_Win win)
 /** Sync all windows
   */
 void ARMCII_Sync(void) {
-  gmr_t *cur_mreg = gmr_list;
-
-  while (cur_mreg) {
-    gmr_sync(cur_mreg);
-    cur_mreg = cur_mreg->next;
-  }
+  gmr_sync_all_windows();
 }

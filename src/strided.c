@@ -34,7 +34,7 @@ void ARMCII_Strided_to_dtype(int stride_array[/*stride_levels*/], int count[/*st
   for (i = stride_levels+1; (i > 0) && (stride_levels > 0) && (count[i-1] == 1); i--)
     stride_levels--;
 
-  /* A correct strided spec should me monotonic increasing and stride_array[i+1] should
+  /* A correct strided spec should be monotonic increasing and stride_array[i+1] should
      be a multiple of stride_array[i]. */
   if (stride_levels > 0) {
     for (i = 1; i < stride_levels; i++) {

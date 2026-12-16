@@ -11,6 +11,7 @@
 #include <armci.h>
 #include <armci_internals.h>
 #include <gmr.h>
+#include <gmr_pool.h>
 
 
 /* -- begin weak symbols block -- */
@@ -67,6 +68,8 @@ int ARMCI_Malloc_group(void **base_ptrs, armci_size_t size, ARMCI_Group *group) 
 
   ARMCII_Assert(PARMCI_Initialized());
 
+  if (gmr_pool_active()) return gmr_pool_malloc(base_ptrs, size, group);
+
   mreg = gmr_create(size, base_ptrs, group);
 
   if (DEBUG_CAT_ENABLED(DEBUG_CAT_ALLOC)) {
@@ -96,6 +99,8 @@ int ARMCI_Malloc_group(void **base_ptrs, armci_size_t size, ARMCI_Group *group) 
   */
 int ARMCI_Free_group(void *ptr, ARMCI_Group *group) {
   gmr_t *mreg;
+
+  if (gmr_pool_active()) return gmr_pool_free(ptr, group);
 
   if (ptr != NULL) {
     mreg = gmr_lookup(ptr, ARMCI_GROUP_WORLD.rank);

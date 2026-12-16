@@ -11,6 +11,7 @@
 #include <armci_internals.h>
 #include <debug.h>
 #include <gmr.h>
+#include <gmr_pool.h>
 
 
 /* -- begin weak symbols block -- */
@@ -99,6 +100,7 @@ int PARMCI_Get(void *src, void *dst, int size, int target) {
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && dst_mreg == NULL) {
+    gmr_check_allocation(src, size, target);
     ARMCI_Copy(src, dst, size);
   }
 
@@ -162,6 +164,7 @@ int PARMCI_Put(void *src, void *dst, int size, int target) {
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && src_mreg == NULL) {
+    gmr_check_allocation(dst, size, target);
     ARMCI_Copy(src, dst, size);
   }
 

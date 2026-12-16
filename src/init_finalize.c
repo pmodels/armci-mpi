@@ -6,6 +6,8 @@
 #include <armci_internals.h>
 #include <debug.h>
 #include <gmr.h>
+#include <gmr_registry.h>
+#include <gmr_pool.h>
 
 #ifdef ENABLE_PROGRESS
 #ifdef HAVE_PTHREADS
@@ -274,7 +276,12 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 
   /* Check for debugging flags */
 
-  ARMCII_GLOBAL_STATE.debug_alloc = ARMCII_Getenv_bool("ARMCI_DEBUG_ALLOC", 0);
+  ARMCII_GLOBAL_STATE.check_overlap         = ARMCII_Getenv_bool("ARMCI_CHECK_OVERLAP", 0);
+  ARMCII_GLOBAL_STATE.check_pointers        = ARMCII_Getenv_bool("ARMCI_CHECK_POINTERS", 0);
+  ARMCII_GLOBAL_STATE.intrinsic_max_bytes   = ARMCII_Getenv_long("ARMCI_INTRINSIC_MAX_ELEMS", 20) * 8;
+  ARMCII_GLOBAL_STATE.acc_trace             = ARMCII_Getenv_bool("ARMCI_ACC_TRACE", 0);
+  ARMCII_GLOBAL_STATE.rmw_trace             = ARMCII_Getenv_bool("ARMCI_RMW_TRACE", 0);
+  ARMCII_GLOBAL_STATE.debug_alloc           = ARMCII_Getenv_bool("ARMCI_DEBUG_ALLOC", 0);
   {
     int junk;
     junk = ARMCII_Getenv_bool("ARMCI_FLUSH_BARRIERS", -1);
@@ -303,17 +310,17 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION < 5)
   /* Open-MPI 5 RMA works a lot better than older releases... */
   ARMCII_GLOBAL_STATE.strided_method = ARMCII_STRIDED_IOV;
-  ARMCII_GLOBAL_STATE.iov_method = ARMCII_IOV_BATCHED;
+  ARMCII_GLOBAL_STATE.iov_method     = ARMCII_IOV_BATCHED;
 #else
   /* IOV performance is irrelevant to NWChem so we take the safe default... */
   ARMCII_GLOBAL_STATE.strided_method = ARMCII_STRIDED_DIRECT;
-  ARMCII_GLOBAL_STATE.iov_method = ARMCII_IOV_BATCHED;
+  ARMCII_GLOBAL_STATE.iov_method     = ARMCII_IOV_BATCHED;
 #endif
 
 #ifdef NO_SEATBELTS
-  ARMCII_GLOBAL_STATE.iov_checks        = 0;
+  ARMCII_GLOBAL_STATE.iov_checks = 0;
 #endif
-  ARMCII_GLOBAL_STATE.iov_checks        = ARMCII_Getenv_bool("ARMCI_IOV_CHECKS", 0);
+  ARMCII_GLOBAL_STATE.iov_checks = ARMCII_Getenv_bool("ARMCI_IOV_CHECKS", 0);
 
   ARMCII_GLOBAL_STATE.iov_batched_limit = ARMCII_Getenv_int("ARMCI_IOV_BATCHED_LIMIT", 0);
   if (ARMCII_GLOBAL_STATE.iov_batched_limit < 0) {
@@ -427,8 +434,10 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
    * - volatile memory pool in the case of MEMKIND
    *
    * The default must be zero to not break backwards compatibility, although
-   * NWChem should always set a value using ARMCI_Set_shm_limit.  */
-  ARMCII_GLOBAL_STATE.memory_limit=ARMCII_Getenv_long("ARMCI_SHM_LIMIT", 0);
+   * NWChem should always set a value using ARMCI_Set_shm_limit.  A limit set
+   * with ARMCI_Set_shm_limit before ARMCI_Init is kept unless the
+   * environment variable overrides it.  */
+  ARMCII_GLOBAL_STATE.memory_limit=ARMCII_Getenv_long("ARMCI_SHM_LIMIT", ARMCII_GLOBAL_STATE.memory_limit);
 
   /* Poke the MPI progress engine at the end of nonblocking (NB) calls */
   ARMCII_GLOBAL_STATE.explicit_nb_progress=ARMCII_Getenv_bool("ARMCI_EXPLICIT_NB_PROGRESS", 1);
@@ -443,8 +452,7 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
   ARMCII_GLOBAL_STATE.use_same_op=ARMCII_Getenv_bool("ARMCI_USE_SAME_OP", 0);
 
   /* Pass mpi_accumulate_granularity=<this> to window constructor */
-  ARMCII_GLOBAL_STATE.accumulate_granularity =
-      ARMCII_Getenv_int("ARMCI_ACCUMULATE_GRANULARITY", 1024 * 1024);
+  ARMCII_GLOBAL_STATE.accumulate_granularity = ARMCII_Getenv_int("ARMCI_ACCUMULATE_GRANULARITY", 1024 * 1024);
   if (ARMCII_GLOBAL_STATE.accumulate_granularity < 0) {
     ARMCII_Warning("Ignoring invalid value for ARMCI_ACCUMULATE_GRANULARITY (%d)\n",
                    ARMCII_GLOBAL_STATE.accumulate_granularity);
@@ -456,7 +464,7 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION == 4)
   if (ARMCII_GLOBAL_STATE.rma_atomicity) {
     if (ARMCI_GROUP_WORLD.rank == 0) {
-      ARMCII_Warning("MPI get_accumulate(REPLACE) is buggy with Open-MPI 4.x UCX on IB"
+      ARMCII_Warning("MPI_Get_accumulate(REPLACE) is buggy with Open-MPI 4.x UCX on IB"
                      " (https://github.com/open-mpi/ompi/issues/14173); "
                      "set ARMCI_RMA_ATOMICITY=0 to disable.\n");
     }
@@ -537,6 +545,11 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
       }
   }
 #endif
+
+  /* Everything that gmr_create looks at is known now.  The registry must exist
+   * before the first window; in pool mode that window is created here. */
+  gmr_registry_init(ARMCII_Getenv("ARMCI_GMR_LOOKUP"));
+  gmr_pool_init();
 
   ARMCII_GLOBAL_STATE.init_count++;
 
@@ -667,6 +680,35 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
       printf("  NONCOLLECTIVE_GROUPS   = %s\n", ARMCII_GLOBAL_STATE.noncollective_groups   ? "TRUE" : "FALSE");
       printf("  CACHE_RANK_TRANSLATION = %s\n", ARMCII_GLOBAL_STATE.cache_rank_translation ? "TRUE" : "FALSE");
       printf("  DEBUG_ALLOC            = %s\n", ARMCII_GLOBAL_STATE.debug_alloc            ? "TRUE" : "FALSE");
+      {
+        const char *requested = ARMCII_Getenv("ARMCI_GMR_LOOKUP");
+        const char *why       = gmr_registry_fallback_reason();
+        if (why != NULL)
+          printf("  GMR_LOOKUP             = %s (%s was requested but %s)\n", gmr_registry_name(), requested, why);
+        else
+          printf("  GMR_LOOKUP             = %s\n", gmr_registry_name());
+
+        if (gmr_pool_active()) {
+          printf("  GMR_POOL               = ACTIVE (one window of %zu bytes per process for the whole run)\n",
+                 (size_t) ARMCII_GLOBAL_STATE.memory_limit);
+          if (gmr_pool_small_max() > 0)
+            printf("  GMR_POOL_SMALL         = ACTIVE (a second window of %zu bytes per process for allocations of at most %zu bytes)\n",
+                   gmr_pool_small_size(), gmr_pool_small_max());
+          else
+            printf("  GMR_POOL_SMALL         = INACTIVE (ARMCI_POOL_SMALL_MAX=0)\n");
+        }
+        else if (why != NULL)
+          printf("  GMR_POOL               = INACTIVE (%s)\n", why);
+        else
+          printf("  GMR_POOL               = INACTIVE (one window per allocation; select it with ARMCI_GMR_LOOKUP=pool and a shm limit)\n");
+      }
+      printf("  CHECK_OVERLAP          = %s\n", ARMCII_GLOBAL_STATE.check_overlap          ? "TRUE" : "FALSE");
+      if (ARMCII_GLOBAL_STATE.intrinsic_max_bytes > 0)
+        printf("  INTRINSIC_MAX_ELEMS    = %ld (windows below %ld bytes, and the pool's small window, get acc_single_intrinsic=true)\n",
+               ARMCII_GLOBAL_STATE.intrinsic_max_bytes/8, ARMCII_GLOBAL_STATE.intrinsic_max_bytes);
+      else
+        printf("  INTRINSIC_MAX_ELEMS    = 0 (acc_single_intrinsic only on the pool's small window)\n");
+      printf("  CHECK_POINTERS         = %s\n", ARMCII_GLOBAL_STATE.check_pointers         ? "TRUE" : "FALSE");
       printf("\n");
       fflush(NULL);
     }
@@ -678,13 +720,13 @@ int PARMCI_Init_thread_comm(int armci_requested, MPI_Comm comm) {
          *      https://github.com/pmodels/mpich/commit/bad898f9df13b5060cbf43ee4acdb3b7b4c9a0f7 */
         /* Update (Aug. 2022): it has reappeared in MPICH 4.x, per
          *      https://github.com/pmodels/mpich/issues/6110 */
-        printf("  Warning: MPI_Win_allocate can lead to correctness issues.\n");
         if ((mpi_implementation == ARMCII_MPICH) && (mpi_impl_major == 4)) {
+          printf("  Warning: MPI_Win_allocate can lead to correctness issues.\n");
           printf("           There is a good chance your implementation is affected!\n");
           printf("           See https://github.com/pmodels/mpich/issues/6110 for details.\n");
+          printf("\n");
+          fflush(NULL);
         }
-        printf("\n");
-        fflush(NULL);
     }
 
     MPI_Barrier(ARMCI_GROUP_WORLD.comm);
@@ -857,6 +899,9 @@ int PARMCI_Finalize(void) {
     }
 #endif /* HAVE_PTHREADS */
 #endif /* ENABLE_PROGRESS */
+
+  if (ARMCII_GLOBAL_STATE.rmw_trace) ARMCII_Rmw_trace_report();
+  if (ARMCII_GLOBAL_STATE.acc_trace) gmr_acc_trace_report();
 
   nfreed = gmr_destroy_all();
 

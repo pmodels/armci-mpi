@@ -8,6 +8,7 @@
 #include <armci.h>
 #include <debug.h>
 #include <gmr.h>
+#include <gmr_pool.h>
 
 /** Initialize Non-blocking handle.
   */
@@ -97,6 +98,7 @@ int PARMCI_NbPut(void *src, void *dst, int size, int target, armci_hdl_t *handle
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && src_mreg == NULL) {
+      gmr_check_allocation(dst, size, target);
       ARMCI_Copy(src, dst, size);
   }
   else {
@@ -136,6 +138,7 @@ int PARMCI_NbGet(void *src, void *dst, int size, int target, armci_hdl_t *handle
 
   /* Local operation */
   if (target == ARMCI_GROUP_WORLD.rank && dst_mreg == NULL) {
+    gmr_check_allocation(src, size, target);
     ARMCI_Copy(src, dst, size);
   }
   else {
@@ -280,20 +283,11 @@ int PARMCI_Wait(armci_hdl_t* handle)
 
 #else
 
-  gmr_t *cur_mreg = gmr_list;
-
   if(handle->aggregate > 0) {
-    while (cur_mreg) {
-      gmr_flushall(cur_mreg, 1); /* local only */
-      cur_mreg = cur_mreg->next;
-    }
+    gmr_flush_all_windows(1); /* local only */
   }
   else {
-    int proc = handle->target;
-    while (cur_mreg) {
-      gmr_flush(cur_mreg, proc, 1); /* local only */
-      cur_mreg = cur_mreg->next;
-    }
+    gmr_flush_proc_all_windows(handle->target, 1); /* local only */
   }
 
 #endif
@@ -389,12 +383,7 @@ int PARMCI_Test(armci_hdl_t* handle)
   */
 int PARMCI_WaitProc(int proc)
 {
-  gmr_t *cur_mreg = gmr_list;
-
-  while (cur_mreg) {
-    gmr_flush(cur_mreg, proc, 1); /* local only */
-    cur_mreg = cur_mreg->next;
-  }
+  gmr_flush_proc_all_windows(proc, 1); /* local only */
   return 0;
 }
 
@@ -413,12 +402,7 @@ int PARMCI_WaitProc(int proc)
   */
 int PARMCI_WaitAll(void)
 {
-  gmr_t *cur_mreg = gmr_list;
-
-  while (cur_mreg) {
-    gmr_flushall(cur_mreg, 1); /* local only */
-    cur_mreg = cur_mreg->next;
-  }
+  gmr_flush_all_windows(1); /* local only */
   return 0;
 }
 

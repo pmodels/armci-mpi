@@ -8,6 +8,7 @@ check_PROGRAMS += benchmarks/ping-pong          \
                   benchmarks/strided-bench      \
                   benchmarks/bench_groups       \
                   benchmarks/rmw_perf           \
+                  benchmarks/gmr_lookup_bench   \
                   # end
 
 TESTS          += benchmarks/ping-pong          \
@@ -23,3 +24,4 @@ benchmarks_contiguous_bench_LDADD = libarmci.la -lm
 benchmarks_strided_bench_LDADD = libarmci.la -lm
 benchmarks_bench_groups_LDADD = libarmci.la -lm
 benchmarks_rmw_perf_LDADD = libarmci.la
+benchmarks_gmr_lookup_bench_LDADD = libarmci.la

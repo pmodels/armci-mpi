@@ -126,6 +126,9 @@ asynchronous progress in ARMCI-MPI.  See the Casper website for details.
 
 # Environment Variables:
 
+Performance background for the options below (the pool, `ARMCI_INTRINSIC_MAX_ELEMS`,
+and the tracing options) is in `PERFORMANCE.md`.
+
 Boolean environment variables are enabled when set to a value beginning with
 't', 'T', 'y', 'Y', or '1'; any other value is interpreted as false.
 
@@ -134,6 +137,61 @@ Boolean environment variables are enabled when set to a value beginning with
 `ARMCI_VERBOSE` (boolean)
 
   Enable extra status output from ARMCI-MPI.
+
+`ARMCI_RMW_TRACE` (boolean)
+
+  At finalize, every rank prints the `ARMCI_Rmw` operations it issued, by
+  target, address, window and count.  See `PERFORMANCE.md`.
+
+`ARMCI_ACC_TRACE` (boolean) and `ARMCI_ACC_TRACE_PREFIX` (string, default `acc_trace`)
+
+  Record every accumulate (time, target, bytes, window, allocation) and write
+  it to `<prefix>.<rank>` at finalize.  Analyse with `profiler/acc_analyze.py`.
+  Slows the run down; see `PERFORMANCE.md`.
+
+`ARMCI_GMR_LOOKUP` (string: index, list, stl, pool)
+
+  How the address of a one-sided operation is mapped to its window.
+  `index` (default) uses a sorted per-process address index; `list` walks a
+  linked list of windows (the original method); `stl` is the same walk over a
+  `std::list`.
+
+  `pool` creates a single window of `ARMCI_SHM_LIMIT` bytes per process in
+  `ARMCI_Init`, keeps it until `ARMCI_Finalize`, and sub-allocates
+  `ARMCI_Malloc` from it, so the lookup is a range check and there are few
+  windows to flush.  Tiny allocations (at most `ARMCI_POOL_SMALL_MAX` bytes,
+  default 256, which is where NXTVAL's counter lives) go to a second window of
+  `ARMCI_POOL_SMALL_SIZE` bytes per process (default 1 MiB, then they spill
+  into the big window), because Open MPI's osc/ucx serializes atomics and
+  accumulates per window and a counter in the big window waits behind
+  unrelated long accumulates (an SCF run was 2x slower).  `ARMCI_POOL_SMALL_MAX=0`
+  gives a single window.  It is only enabled if a limit was set before
+  `ARMCI_Init`, either with `ARMCI_SHM_LIMIT` or with `ARMCI_Set_shm_limit`
+  (the environment variable wins if both are set).  Without one, ARMCI-MPI
+  warns and uses `index`.  Choosing a limit that MPI accepts and that is large
+  enough for the application is the user's responsibility: if the pool is
+  exhausted, ARMCI aborts.  `ARMCI_Malloc_local` is not affected.
+
+`ARMCI_SHM_LIMIT` (integer, bytes)
+
+  Per-process limit on ARMCI shared memory; see `ARMCI_Set_shm_limit`.  It
+  sizes the pool of `ARMCI_GMR_LOOKUP=pool` and the MEMKIND pool.  Default 0,
+  no limit.
+
+`ARMCI_CHECK_POINTERS` (boolean)
+
+  Only with `ARMCI_GMR_LOOKUP=pool`: remember every live allocation of every
+  process so that a pointer that is inside the pool but not inside a live
+  allocation (use after free, or past the end) is rejected like any invalid
+  pointer.  The pool pads every allocation by at least one byte, so the first
+  byte past the end is never the start of the next allocation.  Costs one more `MPI_Allgather` per `ARMCI_Free` and memory
+  proportional to the number of live allocations.  Default off.
+
+`ARMCI_CHECK_OVERLAP` (boolean)
+
+  Abort in window creation if a new window overlaps an existing one on the
+  same target process (slices on different processes are never compared).  This never happens with MPI-allocated windows; the address lookup
+  relies on it.  Costs O(windows x processes) per creation.  Default off.
 
 `ARMCI_DEBUG_ALLOC` (boolean)
 
@@ -146,6 +204,19 @@ Boolean environment variables are enabled when set to a value beginning with
   the ARMCI-MPI3 implementation.)
 
 ## Performance Options
+
+`ARMCI_INTRINSIC_MAX_ELEMS` (integer, default 20)
+
+  Windows smaller than this many 8-byte elements get the window info key
+  `acc_single_intrinsic=true` (0 disables this; the pool's small window always
+  gets it).  The key tells Open MPI's osc/ucx that the window is used with a
+  single predefined datatype, so `MPI_Fetch_and_op` becomes a native UCX atomic
+  instead of taking osc/ucx's per-window accumulate lock.  This is meant for
+  NXTVAL's counter, which is a 16-byte allocation: with the lock, 15 ranks
+  spinning on it starve behind a compute-bound rank 0 (NWChem siosi6: 1024 s
+  index and 2286 s pool, versus about 409 s without the lock).  Do not put
+  accumulates of mixed datatypes into such small allocations with the key set
+  if your MPI treats it as a promise; other MPI libraries ignore the key.
 
 `ARMCI_CACHE_RANK_TRANSLATION` (boolean)
 

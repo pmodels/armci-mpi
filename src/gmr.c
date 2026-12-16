@@ -7,41 +7,58 @@
 #include <armci_internals.h>
 #include <debug.h>
 #include <gmr.h>
+#include <gmr_registry.h>
+#include <gmr_pool.h>
 
-/** Linked list of shared memory regions.
-  */
-gmr_t *gmr_list = NULL;
-
-#ifdef HAVE_PTHREADS
-static pthread_mutex_t gmr_list_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
+#include <stdint.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #ifdef USE_RMA_REQUESTS
 
-#if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
+#if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION == 5) && \
+                         defined(OMPI_MINOR_VERSION) && (OMPI_MINOR_VERSION == 0) && \
+                         defined(OMPI_RELEASE_VERSION) && (OMPI_RELEASE_VERSION <= 11)
 /* Open MPI's UCX OSC component implements each request-based RMA operation
  * with a nonblocking UCX worker flush.  UCX aborts when the 255th unfinished
  * flush overflows its eight-bit endpoint reference count.  Bound operations
- * process-wide because the affected worker is shared by handles and windows. */
+ * process-wide because the affected worker is shared by handles and windows.
+ * https://github.com/open-mpi/ompi/issues/14192 is the issue,
+ * which is likely fixed in the 5.0.11 release... */
 #define ARMCII_OMPI_REQUEST_RMA_LIMIT 128
+#ifdef HAVE_PTHREADS
+/* Threads can issue request-based RMA concurrently under MPI_THREAD_MULTIPLE.
+ * The count is only a bound with a wide margin (128 of 255), so relaxed
+ * ordering is enough: two threads may both flush, or one may increment as
+ * another resets, without harm. */
+#include <stdatomic.h>
+static atomic_uint ompi_request_rma_issued = 0;
+#define ARMCII_RMA_ISSUED_LOAD()  atomic_load_explicit(&ompi_request_rma_issued, memory_order_relaxed)
+#define ARMCII_RMA_ISSUED_RESET() atomic_store_explicit(&ompi_request_rma_issued, 0, memory_order_relaxed)
+#define ARMCII_RMA_ISSUED_INC()   ((void) atomic_fetch_add_explicit(&ompi_request_rma_issued, 1, memory_order_relaxed))
+#else
 static unsigned int ompi_request_rma_issued = 0;
+#define ARMCII_RMA_ISSUED_LOAD()  (ompi_request_rma_issued)
+#define ARMCII_RMA_ISSUED_RESET() (ompi_request_rma_issued = 0)
+#define ARMCII_RMA_ISSUED_INC()   ((void) ++ompi_request_rma_issued)
+#endif
+#endif
+
+#if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
+static void gmr_flush_local_all_cb(gmr_t *mreg, void *ctx)
+{
+  (void) ctx;
+  MPI_Win_flush_local_all(mreg->window);
+}
 #endif
 
 static void gmr_request_rma_begin(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
-  if (ompi_request_rma_issued >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
-    for (gmr_t *mreg = gmr_list; mreg != NULL; mreg = mreg->next) {
-      MPI_Win_flush_local_all(mreg->window);
-    }
-    ompi_request_rma_issued = 0;
+  if (ARMCII_RMA_ISSUED_LOAD() >= ARMCII_OMPI_REQUEST_RMA_LIMIT) {
+    gmr_registry_for_each(gmr_flush_local_all_cb, NULL);
+    ARMCII_RMA_ISSUED_RESET();
   }
 #endif
 }
@@ -49,18 +66,13 @@ static void gmr_request_rma_begin(void)
 static void gmr_request_rma_end(void)
 {
 #if defined(OPEN_MPI) && defined(OMPI_MAJOR_VERSION) && (OMPI_MAJOR_VERSION >= 5)
-  ++ompi_request_rma_issued;
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
+  ARMCII_RMA_ISSUED_INC();
 #endif
 }
 
 #endif
+
+
 
 /** Create a distributed shared memory region. Collective on ARMCI group.
   *
@@ -70,6 +82,12 @@ static void gmr_request_rma_end(void)
   * @return                Pointer to the memory region object.
   */
 gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
+  return gmr_create_hint(local_size, base_ptrs, group, 0);
+}
+
+/** Like gmr_create.  single_intrinsic forces the "acc_single_intrinsic" window info key (see below)
+  * even if the window is larger than ARMCI_INTRINSIC_MAX_ELEMS elements. */
+gmr_t *gmr_create_hint(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group, int single_intrinsic) {
   int           i;
   int           alloc_me, alloc_nproc;
   int           world_me, world_nproc;
@@ -98,6 +116,10 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
     }
   }
 
+  /* a window with the same size on all processes is "tiny" if it is below the threshold */
+  const int tiny = ARMCII_GLOBAL_STATE.intrinsic_max_bytes > 0 &&
+                   max_local_size < (gmr_size_t) ARMCII_GLOBAL_STATE.intrinsic_max_bytes;
+
   MPI_Comm_rank(ARMCI_GROUP_WORLD.comm, &world_me);
   MPI_Comm_size(ARMCI_GROUP_WORLD.comm, &world_nproc);
 
@@ -119,6 +141,7 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
   mreg->prev           = NULL;
   mreg->next           = NULL;
   mreg->unified        = false;
+  mreg->single_intrinsic = tiny || single_intrinsic;
 
   /* Allocate my slice of the GMR */
   alloc_slices[alloc_me].size = local_size;
@@ -180,6 +203,16 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
 
   if (strlen(ARMCII_GLOBAL_STATE.rma_ordering) > 0) {
       MPI_Info_set(win_info, "accumulate_ordering", ARMCII_GLOBAL_STATE.rma_ordering);
+  }
+
+  /* Open MPI osc/ucx: a window that is used with a single predefined datatype (a counter that only
+     sees MPI_Fetch_and_op on MPI_LONG, e.g. NXTVAL) can use native UCX atomics instead of taking
+     osc/ucx's per-window, per-target accumulate lock.  That lock is held by whichever process has the
+     counter's fetch-and-add in flight and needs the target's MPI progress, which a compute-bound
+     rank 0 does not make.  Applied to tiny windows (ARMCI_INTRINSIC_MAX_ELEMS) and to the pool's
+     small window.  Other MPI implementations ignore the key. */
+  if (tiny || single_intrinsic) {
+      MPI_Info_set(win_info, "acc_single_intrinsic", "true");
   }
 
   /* give hint to CASPER to avoid extra work for lock permission */
@@ -285,33 +318,8 @@ gmr_t *gmr_create(gmr_size_t local_size, void **base_ptrs, ARMCI_Group *group) {
 #endif
   }
 
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
-  /* Append the new region onto the region list */
-  if (gmr_list == NULL) {
-    gmr_list = mreg;
-
-  } else {
-    gmr_t *parent = gmr_list;
-
-    while (parent->next != NULL)
-      parent = parent->next;
-
-    parent->next = mreg;
-    mreg->prev   = parent;
-  }
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
+  /* Add the new region to the registry of windows */
+  gmr_registry_add(mreg);
 
   return mreg;
 }
@@ -366,33 +374,8 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
   /* If it's still not found, the user may have passed the wrong group */
   ARMCII_Assert_msg(mreg != NULL, "Could not locate the desired allocation");
 
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_lock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
-
-  /* Remove from the list of mem regions */
-  if (mreg->prev == NULL) {
-    ARMCII_Assert(gmr_list == mreg);
-    gmr_list = mreg->next;
-
-    if (mreg->next != NULL)
-      mreg->next->prev = NULL;
-
-  } else {
-    mreg->prev->next = mreg->next;
-    if (mreg->next != NULL)
-      mreg->next->prev = mreg->prev;
-  }
-
-#ifdef HAVE_PTHREADS
-  if (ARMCII_GLOBAL_STATE.thread_level == MPI_THREAD_MULTIPLE) {
-    int ptrc = pthread_mutex_unlock(&gmr_list_mutex);
-    ARMCII_Assert(ptrc == 0);
-  }
-#endif
+  /* Remove from the registry of mem regions */
+  gmr_registry_remove(mreg);
 
   ARMCII_Assert_msg(mreg->window != MPI_WIN_NULL, "A non-null mreg contains a null window.");
   MPI_Win_unlock_all(mreg->window);
@@ -426,43 +409,59 @@ void gmr_destroy(gmr_t *mreg, ARMCI_Group *group) {
 int gmr_destroy_all(void) {
   int count = 0;
 
-  while (gmr_list != NULL) {
-    gmr_destroy(gmr_list, &gmr_list->group);
+  /* Pool mode: the one window is not a leak; the allocations in it that were
+   * never freed are. */
+  count += gmr_pool_finalize();
+
+  gmr_t *mreg;
+  while ((mreg = gmr_registry_first()) != NULL) {
+    gmr_destroy(mreg, &mreg->group);
     count++;
   }
+  gmr_registry_finalize();
 
   return count;
 }
 
-/** Lookup a shared memory region using an address and process id.
-  *
-  * @param[in] ptr  Pointer within range of the segment (e.g. base pointer).
-  * @param[in] proc Process on which the data lives.
-  * @return         Pointer to the mem region object.
-  */
-gmr_t *gmr_lookup(void *ptr, int proc) {
-  gmr_t *mreg;
+/** Lookup of windows by address is gmr_lookup(), see gmr_registry.cc. */
 
-  mreg = gmr_list;
-
-  while (mreg != NULL) {
-    ARMCII_Assert(proc < mreg->nslices);
-
-    /* Jeff: Why is uint8_t used here?  .base is (void*). */
-    if (proc < mreg->nslices) {
-      const uint8_t   *base = mreg->slices[proc].base;
-      const gmr_size_t size = mreg->slices[proc].size;
-
-      if ((uint8_t*) ptr >= base && (uint8_t*) ptr < base + size)
-        break;
-    }
-
-    mreg = mreg->next;
-  }
-
-  return mreg;
+static void gmr_flushall_cb(gmr_t *mreg, void *ctx)
+{
+  gmr_flushall(mreg, *(int *) ctx);
 }
 
+static void gmr_syncall_cb(gmr_t *mreg, void *ctx)
+{
+  (void) ctx;
+  gmr_sync(mreg);
+}
+
+typedef struct { int proc; int local_only; } gmr_flush_proc_arg_t;
+
+static void gmr_flush_proc_cb(gmr_t *mreg, void *ctx)
+{
+  const gmr_flush_proc_arg_t *a = (const gmr_flush_proc_arg_t *) ctx;
+  gmr_flush(mreg, a->proc, a->local_only);
+}
+
+/** Flush all processes of every window. */
+void gmr_flush_all_windows(int local_only)
+{
+  gmr_registry_for_each(gmr_flushall_cb, &local_only);
+}
+
+/** Flush process `proc` of every window. */
+void gmr_flush_proc_all_windows(int proc, int local_only)
+{
+  gmr_flush_proc_arg_t a = { proc, local_only };
+  gmr_registry_for_each(gmr_flush_proc_cb, &a);
+}
+
+/** Sync every window. */
+void gmr_sync_all_windows(void)
+{
+  gmr_registry_for_each(gmr_syncall_cb, NULL);
+}
 
 /** One-sided put operation.  Source buffer must be private.
   *
@@ -516,6 +515,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -525,7 +525,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
     gmr_request_rma_begin();
  
-    if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+    if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
         MPI_Raccumulate(src, src_count, src_type, grp_proc,
                         (MPI_Aint) disp, dst_count, dst_type,
                         MPI_REPLACE, mreg->window, &req);
@@ -545,7 +545,7 @@ int gmr_put_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
 #endif
 
-  if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+  if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
       MPI_Accumulate(src, src_count, src_type, grp_proc,
                      (MPI_Aint) disp, dst_count, dst_type,
                      MPI_REPLACE, mreg->window);
@@ -619,6 +619,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
   MPI_Type_get_true_extent(src_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + src_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (src != MPI_BOTTOM) gmr_check_allocation(src, src_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -628,7 +629,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
     gmr_request_rma_begin();
  
-    if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+    if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
         // Using the source type instead of MPI_BYTE works around an MPICH bug that appears with
         // Intel MPI 2021.10 and Cray MPI 8.1.29
         MPI_Rget_accumulate(NULL, 0, src_type /* MPI_BYTE */,
@@ -650,7 +651,7 @@ int gmr_get_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src_type,
 
 #endif
 
-  if (ARMCII_GLOBAL_STATE.rma_atomicity) {
+  if (ARMCII_GLOBAL_STATE.rma_atomicity && !gmr_atomics_only(mreg)) {
       MPI_Get_accumulate(NULL, 0, MPI_BYTE, dst, dst_count, dst_type, grp_proc,
                          (MPI_Aint) disp, src_count, src_type, MPI_NO_OP, mreg->window);
   } else {
@@ -689,6 +690,69 @@ int gmr_accumulate(gmr_t *mreg, void *src, void *dst, int count, MPI_Datatype ty
 }
 
 
+
+/* ------------------------------------------------------------------------- *
+ * ARMCI_ACC_TRACE: record every accumulate (when it was issued, how long the
+ * MPI call took, the target, the window and the allocation it landed in), so
+ * that the concurrency between accumulates to different allocations can be
+ * analysed offline.  An allocation is identified by (target, slice base); a
+ * window by (target, base of the window's slice).  In index mode these are the
+ * same; in pool mode many allocations share one window.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+  double   t0, t1;       /* CLOCK_MONOTONIC seconds around the MPI call */
+  uint64_t win;          /* base of the target's window slice */
+  uint64_t alloc;        /* base of the target's allocation */
+  uint32_t bytes;
+  int16_t  target;       /* absolute rank */
+  int16_t  kind;         /* 0 accumulate, 1 get-accumulate */
+} acc_event_t;
+
+static acc_event_t *acc_events = NULL;
+static size_t acc_nevents = 0, acc_cap = 0;
+
+static double acc_now(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+}
+
+static void acc_record(int kind, gmr_t *mreg, void *dst, int proc, size_t bytes, double t0, double t1)
+{
+  acc_event_t *e;
+  void *ab;
+  if (acc_nevents == acc_cap) {
+    acc_cap = acc_cap ? 2*acc_cap : (1u<<16);
+    acc_events = (acc_event_t *) realloc(acc_events, acc_cap*sizeof(acc_event_t));
+    ARMCII_Assert_msg(acc_events != NULL, "out of memory for ARMCI_ACC_TRACE");
+  }
+  e = &acc_events[acc_nevents++];
+  e->t0 = t0; e->t1 = t1;
+  e->win = (uint64_t) (uintptr_t) mreg->slices[proc].base;
+  ab = gmr_pool_alloc_base(dst, proc);
+  e->alloc = ab != NULL ? (uint64_t) (uintptr_t) ab : e->win;
+  e->bytes = (uint32_t) bytes;
+  e->target = (int16_t) proc;
+  e->kind = (int16_t) kind;
+}
+
+/** Write this process's trace to <ARMCI_ACC_TRACE_PREFIX or acc_trace>.<rank>. */
+void gmr_acc_trace_report(void)
+{
+  char name[512];
+  const char *prefix = getenv("ARMCI_ACC_TRACE_PREFIX");
+  FILE *f;
+  snprintf(name, sizeof(name), "%s.%d", prefix != NULL ? prefix : "acc_trace", ARMCI_GROUP_WORLD.rank);
+  f = fopen(name, "wb");
+  if (f == NULL) { perror(name); return; }
+  fwrite(acc_events, sizeof(acc_event_t), acc_nevents, f);
+  fclose(f);
+  free(acc_events);
+  acc_events = NULL; acc_nevents = acc_cap = 0;
+}
+
 /** One-sided accumulate operation with typed arguments.  Source buffer must be private.
   *
   * @param[in] mreg      Memory region
@@ -725,6 +789,7 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
 
 #ifdef USE_RMA_REQUESTS
 
@@ -733,10 +798,15 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
     MPI_Request req = MPI_REQUEST_NULL;
 
     gmr_request_rma_begin();
- 
+
+    {
+    const double t0 = ARMCII_GLOBAL_STATE.acc_trace ? acc_now() : 0.0;
     MPI_Raccumulate(src, src_count, src_type, grp_proc,
                     (MPI_Aint) disp, dst_count, dst_type,
                     MPI_SUM, mreg->window, &req);
+    if (ARMCII_GLOBAL_STATE.acc_trace)
+      acc_record(0, mreg, dst, proc, (size_t) dst_count*extent, t0, acc_now());
+    }
 
     gmr_request_rma_end();
  
@@ -748,7 +818,12 @@ int gmr_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype src
 
 #endif
 
+  {
+  const double t0 = ARMCII_GLOBAL_STATE.acc_trace ? acc_now() : 0.0;
   MPI_Accumulate(src, src_count, src_type, grp_proc, (MPI_Aint) disp, dst_count, dst_type, MPI_SUM, mreg->window);
+  if (ARMCII_GLOBAL_STATE.acc_trace)
+    acc_record(0, mreg, dst, proc, (size_t) dst_count*extent, t0, acc_now());
+  }
 
 #ifndef USE_RMA_REQUESTS
 
@@ -779,6 +854,29 @@ int gmr_get_accumulate(gmr_t *mreg, void *src, void *out, void *dst, int count,
 {
   ARMCII_Assert_msg(src != NULL && out != NULL, "Invalid local address(es)");
   return gmr_get_accumulate_typed(mreg, src, count, type, out, count, type, dst, count, type, op, proc, handle);
+}
+
+/** (R)get_accumulate on an atomics-only window (see gmr_atomics_only) as one MPI_Fetch_and_op per
+  * element, which is what makes it atomic element by element anyway.  Only a count of elements of one
+  * predefined datatype can be done this way; the result is in out when this returns. */
+static void gmr_get_accumulate_by_fop(gmr_t *mreg, void *src, void *out, int count, MPI_Datatype type,
+                                      MPI_Aint disp, MPI_Op op, int grp_proc)
+{
+  MPI_Aint lb, extent;
+  MPI_Type_get_extent(type, &lb, &extent);
+
+  for (int i = 0; i < count; i++) {
+    /* MPI_NO_OP ignores the origin buffer */
+    void *origin = (op == MPI_NO_OP || src == NULL) ? (void *) ((uint8_t *) out + i*extent)
+                                                    : (void *) ((uint8_t *) src + i*extent);
+    MPI_Fetch_and_op(origin, (uint8_t *) out + i*extent, type, grp_proc, disp + i*extent, op, mreg->window);
+  }
+
+  if (ARMCII_GLOBAL_STATE.end_to_end_flush) {
+    MPI_Win_flush(grp_proc, mreg->window);
+  } else {
+    MPI_Win_flush_local(grp_proc, mreg->window);
+  }
 }
 
 /** One-sided get-accumulate operation with typed arguments.  Source and output buffer must be private.
@@ -822,6 +920,24 @@ int gmr_get_accumulate_typed(gmr_t *mreg, void *src, int src_count, MPI_Datatype
   MPI_Type_get_true_extent(dst_type, &lb, &extent);
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp + dst_count*extent <= mreg->slices[proc].size, "Transfer is out of range");
+  if (dst != MPI_BOTTOM) gmr_check_allocation(dst, dst_count*extent, proc);
+
+  if (gmr_atomics_only(mreg)) {
+    int combiner, ni, na, nd;
+    MPI_Type_get_envelope(dst_type, &ni, &na, &nd, &combiner);
+    ARMCII_Assert_msg(combiner == MPI_COMBINER_NAMED && out_type == dst_type && out_count == dst_count &&
+                      (src == NULL || src_type == dst_type) && (src == NULL || src_count == dst_count),
+                      "get-accumulate on a tiny (acc_single_intrinsic) window needs one predefined datatype "
+                      "and equal counts; use ARMCI_INTRINSIC_MAX_ELEMS=0 and ARMCI_POOL_SMALL_MAX=0 otherwise");
+
+    gmr_get_accumulate_by_fop(mreg, src, out, dst_count, dst_type, (MPI_Aint) disp, op, grp_proc);
+
+#ifndef USE_RMA_REQUESTS
+    if (handle!=NULL) handle->target = grp_proc;
+#endif
+    /* already complete: nothing for the handle to wait for */
+    return 0;
+  }
 
 #ifdef USE_RMA_REQUESTS
 
@@ -890,8 +1006,10 @@ int gmr_fetch_and_op(gmr_t *mreg, void *src, void *out, void *dst,
   // Perform checks
   ARMCII_Assert_msg(disp >= 0 && disp < mreg->slices[proc].size, "Invalid remote address");
   ARMCII_Assert_msg(disp <= mreg->slices[proc].size, "Transfer is out of range");
+  { int tsize; MPI_Type_size(type, &tsize); gmr_check_allocation(dst, tsize, proc); }
 
-  if (ARMCII_GLOBAL_STATE.use_request_atomics) {
+  /* osc/ucx aborts on MPI_Rget_accumulate in a window created with acc_single_intrinsic */
+  if (ARMCII_GLOBAL_STATE.use_request_atomics && !gmr_atomics_only(mreg)) {
 
     MPI_Request req;
     MPI_Rget_accumulate(src, 1, type, out, 1, type, grp_proc, (MPI_Aint) disp, 1, type, op, mreg->window, &req);
